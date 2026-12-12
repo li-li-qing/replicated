@@ -177,35 +177,80 @@ do
         C:QueuePush(evidence.events,row)
         evidence.counters[reason]=(tonumber(evidence.counters[reason]) or 0)+1
     end
+    local TARGET_LIMIT=512
     local function Init(state)
-        state.targets={};state.targetOrder=C:NewBoundedQueue(512);state.targetCount=0;state.deathOrder=C:NewBoundedQueue(512)
+        state.targets={};state.targetOldest,state.targetNewest=nil,nil
+        state.targetCount=0;state.deathOrder=C:NewBoundedQueue(512)
         state.lastDeath={};state.deathByName={};state.notices={};state.noticeCount=0;state.noticeScheduled=false
-        state.honorReceipts={};state.explicitReceipts={};state.honorScheduled=false;state.honorEpoch=(state.honorEpoch or 0)+1
+        state.firstNotice,state.lastNotice=nil,nil
+        state.honorReceipts={count=0};state.explicitReceipts={count=0};state.honorScheduled=false;state.honorEpoch=(state.honorEpoch or 0)+1
         state.honorSuppressedUntil=nil
     end
     Init(metric.state)
     -- 与明确归属现有8秒补证窗一致。荣誉先等1.5秒接收正常延迟的击杀通知；已补记的荣誉仍保留配对位，迟到归属只补名单。
     -- 金额不含目标ID，只能按同一短时间段一对一消耗证据；有界保留，不按同额合并两次真实奖励。
     local HONOR_WINDOW,HONOR_GRACE,HONOR_LIMIT=8000,1500,256
-    local function PruneReceipts(rows,now)
-        local kept=0
-        for i=1,#rows do
-            local row=rows[i]
-            if not row.matched and (now-row.at<=HONOR_WINDOW or (row.dueAt and not row.settled)) then kept=kept+1;rows[kept]=row end
-        end
-        for i=#rows,kept+1,-1 do rows[i]=nil end
+    -- 按接收顺序一对一配对；已结算荣誉仍保留到配对窗结束。pending 指向下一份待结算的荣誉。
+    local function AppendReceipt(queue,row)
+        local last=queue.last
+        if last then
+            if last.at>row.at then queue.inversions=(queue.inversions or 0)+1 end
+            last.next=row
+        else queue.first=row end
+        row.prev,queue.last=last,row
+        queue.count=queue.count+1
+        if row.dueAt and not queue.pending then queue.pending=row end
     end
-    local function FindReceipt(rows,now)
-        PruneReceipts(rows,now)
-        for _,row in ipairs(rows) do if not row.matched and now>=row.at and now-row.at<=HONOR_WINDOW then row.matched=true;return row end end
+    local function Inversion(left,right)
+        return left and right and left.at>right.at and 1 or 0
+    end
+    local function RemoveReceipt(queue,row)
+        if queue.inversions then
+            -- 只更新摘除点相邻的逆序对，时钟恢复后不必等整条队列清空才恢复顺序处理。
+            local remaining=queue.inversions-Inversion(row.prev,row)-Inversion(row,row.next)+Inversion(row.prev,row.next)
+            queue.inversions=remaining>0 and remaining or nil
+        end
+        if row.prev then row.prev.next=row.next else queue.first=row.next end
+        if row.next then row.next.prev=row.prev else queue.last=row.prev end
+        if queue.pending==row then queue.pending=row.next end
+        if queue.pastWindow==row then queue.pastWindow=nil end
+        row.prev,row.next=nil,nil
+        queue.count=queue.count-1
+    end
+    local function PruneReceipts(queue,now)
+        local row=queue.first
+        while row do
+            local following=row.next
+            if now-row.at>HONOR_WINDOW and (not row.dueAt or row.settled) then RemoveReceipt(queue,row)
+            elseif not queue.inversions then break end
+            row=following
+        end
+    end
+    local function FindReceipt(queue,now)
+        PruneReceipts(queue,now)
+        local row=queue.first
+        -- 调度器阻塞时，超窗荣誉仍须结算，但新击杀只需检查上次跳过的位置之后。
+        -- 用本次时间重新验证游标，时间回退仍从队头寻找可配对的旧凭据。
+        if not queue.inversions and queue.pastWindow and now-queue.pastWindow.at>HONOR_WINDOW then row=queue.pastWindow.next end
+        while row do
+            local age=now-row.at
+            if age>=0 and age<=HONOR_WINDOW then
+                RemoveReceipt(queue,row);row.matched=true;return row
+            end
+            if not queue.inversions then
+                if age<0 then break end
+                queue.pastWindow=row
+            end
+            row=row.next
+        end
     end
     local function AddExplicitReceipt(state,now,live,history,death)
         PruneReceipts(state.explicitReceipts,now)
-        if #state.explicitReceipts>=HONOR_LIMIT then
-            state.honorSuppressedUntil=now+HONOR_WINDOW;table.remove(state.explicitReceipts,1)
+        if state.explicitReceipts.count>=HONOR_LIMIT then
+            state.honorSuppressedUntil=now+HONOR_WINDOW;RemoveReceipt(state.explicitReceipts,state.explicitReceipts.first)
         end
         local h=Feature.PersonalHistory;local date,stamp;if h then date,stamp=h:Timestamp() end
-        state.explicitReceipts[#state.explicitReceipts+1]={at=now,liveKill=live,historyKill=history,death=death,recordTime={date=date,stamp=stamp}}
+        AppendReceipt(state.explicitReceipts,{at=now,liveKill=live,historyKill=history,death=death,recordTime={date=date,stamp=stamp}})
     end
     local function CreditHonor(state,row)
         if row.matched or row.settled then return false end
@@ -230,11 +275,17 @@ do
     local ScheduleHonor
     ScheduleHonor=function(self)
         if self.state.honorScheduled then return true end
-        local due
-        for _,row in ipairs(self.state.honorReceipts) do
-            if not row.matched and not row.settled and (not due or row.dueAt<due) then due=row.dueAt end
+        local queue=self.state.honorReceipts
+        while queue.pending and queue.pending.settled do queue.pending=queue.pending.next end
+        if not queue.pending then return true end
+        local due=queue.pending.dueAt
+        if queue.inversions then
+            local row=queue.pending.next
+            while row do
+                if not row.settled and row.dueAt<due then due=row.dueAt end
+                row=row.next
+            end
         end
-        if not due then return true end
         local scheduler=S.Scheduler;if not scheduler then return false end
         if type(scheduler.SetTaskModule)=="function" then scheduler:SetTaskModule("v3_combat_kills_honor","combat_analytics",true) end
         local state,generation,epoch=self.state,S.Generation,self.state.honorEpoch
@@ -242,8 +293,22 @@ do
         local ok=scheduler:AddOneShot("v3_combat_kills_honor",math.max(50,due-C:NowMs()),function()
             if S.Generation~=generation or self.state~=state or state.honorEpoch~=epoch or not Analytics.activeMetrics.kills then return true end
             state.honorScheduled=false;local now=C:NowMs();local changed=false
-            for _,row in ipairs(state.honorReceipts) do if row.dueAt<=now then changed=CreditHonor(state,row) or changed end end
-            PruneReceipts(state.honorReceipts,now)
+            if queue.inversions then
+                -- 时间戳倒序时仍按接收顺序结算所有到期项。提交历史可能同步配对/移除后续项。
+                local ready,row={},queue.pending
+                while row do
+                    if not row.settled and row.dueAt<=now then ready[#ready+1]=row end
+                    row=row.next
+                end
+                for _,item in ipairs(ready) do changed=CreditHonor(state,item) or changed end
+            else
+                while queue.pending and queue.pending.dueAt<=now do
+                    local row=queue.pending
+                    queue.pending=row.next
+                    changed=CreditHonor(state,row) or changed
+                end
+            end
+            PruneReceipts(queue,now)
             if changed then Analytics:NotifyMetricChanged("honor_assisted_kills") end
             ScheduleHonor(self);return true
         end,self,"P3",1)
@@ -271,34 +336,48 @@ do
         if now<(self.state.honorSuppressedUntil or 0) then Evidence(fact,"decision","honor_pairing_overflow",nil,name);return false end
         -- 溢出时宁可留下诊断，也不能丢掉去重位后再把同一份证据加两遍。
         PruneReceipts(self.state.honorReceipts,now)
-        if #self.state.honorReceipts>=HONOR_LIMIT then Evidence(fact,"decision","honor_pairing_overflow",nil,name);return false end
+        if self.state.honorReceipts.count>=HONOR_LIMIT then Evidence(fact,"decision","honor_pairing_overflow",nil,name);return false end
         local history=Feature.PersonalHistory;local date,stamp
         if history then date,stamp=history:Timestamp() end
         local row={at=now,dueAt=now+HONOR_GRACE,name=name,amount=amount,recordTime={date=date,stamp=stamp}}
-        self.state.honorReceipts[#self.state.honorReceipts+1]=row
-        if not ScheduleHonor(self) then row.matched=true;Evidence(fact,"decision","honor_scheduler_unavailable",nil,name);return false end
+        AppendReceipt(self.state.honorReceipts,row)
+        if not ScheduleHonor(self) then RemoveReceipt(self.state.honorReceipts,row);Evidence(fact,"decision","honor_scheduler_unavailable",nil,name);return false end
         Evidence(fact,"decision","honor_awaiting_explicit",nil,name,{honorAmount=amount});return true
     end
     -- 原生战争序号只用于定位漏通知；字段生命周期尚待系统累计验证，绝不能据此补写永久历史。
     local nativeCounter=nil
+    local function RemoveTarget(state,row)
+        -- 结算期间可能同步采到同名新目标。只移除本次结算最初读取的那条记录。
+        if row==nil or state.targets[row.name]~=row then return end
+        local older,newer=row.older,row.newer
+        if older then older.newer=newer else state.targetOldest=newer end
+        if newer then newer.older=older else state.targetNewest=older end
+        state.targets[row.name]=nil
+        state.targetCount=state.targetCount-1
+        row.older,row.newer=nil,nil
+    end
     local function EnsureTarget(state,name)
+        local known=state.targets[name]
+        if known then return known end
         name=C:Trim(name); if name=="" then return nil end
         local row=state.targets[name]; if row then return row end
-        if state.targetCount>=512 then
-            local victim
-            C:QueueEach(state.targetOrder,function(candidate) if victim==nil and candidate.active==true then victim=candidate end end)
-            if victim then state.targets[victim.name]=nil;victim.active=false;state.targetCount=state.targetCount-1 end
-        end
-        row={name=name,active=true};state.targets[name]=row;state.targetCount=state.targetCount+1;C:QueuePush(state.targetOrder,row);return row
+        -- 只保留活跃目标，重复受击只更新时间证据，保留首次入队顺序。
+        if state.targetCount>=TARGET_LIMIT then RemoveTarget(state,state.targetOldest) end
+        local previous=state.targetNewest
+        row={name=name,older=previous}
+        if previous then previous.newer=row else state.targetOldest=row end
+        state.targetNewest=row
+        state.targets[name]=row
+        state.targetCount=state.targetCount+1
+        return row
     end
-    local function RecordDamage(state,fact)
-        if fact.category~="damage" or (tonumber(fact.amount) or 0)<=0 then return false end
-        local kind=KnownKind(fact.targetName,fact.targetKind)
+    local function RecordDamageEvidence(self,sourceName,targetName,targetKind,amount,at,fromSelf)
+        if (tonumber(amount) or 0)<=0 or C:Trim(sourceName)=="" then return false end
+        local kind=KnownKind(targetName,targetKind)
         if kind=="NPC" then return false end
-        local source=C:Trim(fact.sourceName);if source=="" then return false end
-        local target=EnsureTarget(state,fact.targetName);if target==nil then return false end
-        target.lastDamageAt=At(fact)
-        if Analytics:IsSelfActor(source,fact.sourceId) then target.selfDamageObserved=true end
+        local target=EnsureTarget(self.state,targetName);if target==nil then return false end
+        target.lastDamageAt=math.max(0,tonumber(at) or C:NowMs())
+        if fromSelf then target.selfDamageObserved=true end
         if kind=="PLAYER" then target.victimKind=kind end
         return false
     end
@@ -327,6 +406,29 @@ do
             row.targets[victim]=1;actor.skillKillTargetCount=(tonumber(actor.skillKillTargetCount) or 0)+1
         else row.omittedTargets=row.omittedTargets+1 end
     end
+    local function SkillTargetRows(row,filter,orders)
+        if filter~=nil and filter~=row.key then return {} end
+        local order=orders and orders[row.key]
+        if order then
+            local targets={}
+            for i,name in ipairs(order) do
+                local count=row.targets[name]
+                targets[i]={key=name,name=name,value=count,kills=count}
+            end
+            return targets
+        end
+        local targets=C:MapRows(row.targets,128,"kills")
+        if orders then
+            order={}
+            for i,target in ipairs(targets) do order[i]=target.key end
+            orders[row.key]=order
+        end
+        return targets
+    end
+    local function SkillRow(row,filter,orders)
+        return {key=row.key,name=row.name,abilityId=row.abilityId,kills=row.kills,
+            targets=SkillTargetRows(row,filter,orders),omittedTargets=row.omittedTargets}
+    end
     local function SkillKillProjection(state,opt)
         local actor=state.actors[tostring(opt.actorKey or "")]
         if not actor and C:Trim(opt.actorName)~="" then actor=state.actors[C:ActorKey(opt.actorName)] end
@@ -335,37 +437,24 @@ do
         if actor then
             -- DPS 的 key 可能小写，必须先按原 actorName 回退解析，再复用真实角色键。
             for _,entry in ipairs(skillCache) do if entry.key==actor.key then cached=entry;break end end
-            if not cached or cached.seen==true then
-                for _,row in pairs(actor.skillKills or {}) do
-                    rows[#rows+1]={key=row.key,name=row.name,abilityId=row.abilityId,kills=row.kills,
-                        targets=C:MapRows(row.targets,128,"kills"),omittedTargets=row.omittedTargets}
-                end
-                table.sort(rows,function(a,b)if a.kills~=b.kills then return a.kills>b.kills end return a.key<b.key end)
-                if not cached then
-                    -- 每版本首次读取只留标量准入标记；频繁新击杀后的单次读取不建立整份索引。
-                    -- 同角色第二次读取才准入，第三次起复用；绝不保存本次公开 skills/targets。
-                    skillCache[nextSkillCache]={key=actor.key,seen=true};nextSkillCache=nextSkillCache%4+1
-                else
-                    -- 顺序数组以版本内的私有技能行分段，后接已排序的目标名；至多66+128项。
-                    -- 行引用只属于当前 state，公开 skills/targets 均为新表，不会反向写入它。
-                    local order={}
-                    for _,row in ipairs(rows) do
-                        order[#order+1]=actor.skillKills[row.key]
-                        for _,target in ipairs(row.targets) do order[#order+1]=target.key end
-                    end
-                    cached.order,cached.seen=order,nil
-                end
+            -- 缺省返回完整名单，false 仅读技能合计，技能键仅读对应名单。
+            local filter=opt.killTargetSkillKey
+            if cached and cached.order then
+                for i,row in ipairs(cached.order) do rows[i]=SkillRow(row,filter,cached.targetOrders) end
             else
-                local row,targets
-                for _,item in ipairs(cached.order) do
-                    if type(item)=="table" then
-                        row,targets=item,{}
-                        rows[#rows+1]={key=row.key,name=row.name,abilityId=row.abilityId,kills=row.kills,
-                            targets=targets,omittedTargets=row.omittedTargets}
-                    else
-                        local value=tonumber(row.targets[item]) or 0
-                        targets[#targets+1]={key=item,name=item,value=value,kills=value}
-                    end
+                local orders=cached and {}
+                for _,row in pairs(actor.skillKills or {}) do
+                    rows[#rows+1]=SkillRow(row,filter,orders)
+                end
+                if #rows>1 then
+                    table.sort(rows,function(a,b)if a.kills~=b.kills then return a.kills>b.kills end return a.key<b.key end)
+                end
+                if not cached then
+                    -- 每版本首次读取只留角色键；第二次才缓存排序，未打开的名单不建立索引。
+                    skillCache[nextSkillCache]={key=actor.key};nextSkillCache=nextSkillCache%4+1
+                else
+                    cached.order,cached.targetOrders={},orders
+                    for i,row in ipairs(rows) do cached.order[i]=actor.skillKills[row.key] end
                 end
             end
         end
@@ -449,29 +538,49 @@ do
         Evidence(fact,"decision",reason,victimName,killer,{confidence=confidence,playerVictim=playerVictim==true,
             selfDamageObserved=ledger and ledger.selfDamageObserved==true or false,liveKill=liveKill,historyKill=historyKill,upgraded=upgrade==true})
         death.liveKill=death.liveKill or liveKill;death.historyKill=death.historyKill or historyKill
-        state.targets[victimName]=nil;if ledger and ledger.active then ledger.active=false;state.targetCount=math.max(0,state.targetCount-1) end
+        RemoveTarget(state,ledger)
         state.revision=(tonumber(state.revision) or 0)+1
         return true
     end
     -- notice 可能先于带最后一击来源的 COMBAT_MSG。先保留1.5秒，直接事实到达即取消通知，
     -- 缺归属时只确认死亡，明确来源晚到仍可补证；所有通知共用一个有界 one-shot。
+    local function QueueNotice(state,name,at)
+        local row={name=name,at=at,dueAt=at+1500}
+        local previous=state.lastNotice
+        -- 本地接收时间通常递增，直接挂到队尾。延迟到达的时间戳仍按真实期限插入。
+        while previous and previous.dueAt>row.dueAt do previous=previous.prev end
+        local following
+        if previous then following=previous.next;previous.next=row
+        else following=state.firstNotice;state.firstNotice=row end
+        row.prev,row.next=previous,following
+        if following then following.prev=row else state.lastNotice=row end
+        state.notices[name]=row
+        state.noticeCount=state.noticeCount+1
+        return row
+    end
+    local function RemoveNotice(state,row)
+        if row.prev then row.prev.next=row.next else state.firstNotice=row.next end
+        if row.next then row.next.prev=row.prev else state.lastNotice=row.prev end
+        row.prev,row.next=nil,nil
+        state.notices[row.name]=nil
+        state.noticeCount=state.noticeCount-1
+    end
     local function ScheduleNotices(self)
         if self.state.noticeScheduled or self.state.noticeCount<=0 then return true end
         local scheduler=S.Scheduler
         if not scheduler or type(scheduler.AddOneShot)~="function" then return false end
         self.state.noticeScheduled=true
-        local nextAt
-        for _,row in pairs(self.state.notices) do if not nextAt or row.dueAt<nextAt then nextAt=row.dueAt end end
+        local nextAt=self.state.firstNotice.dueAt
         if type(scheduler.SetTaskModule)=="function" then scheduler:SetTaskModule("v3_combat_kills_notices","combat_analytics",true) end
-        local ok=scheduler:AddOneShot("v3_combat_kills_notices",math.max(50,(nextAt or C:NowMs())-C:NowMs()),function()
+        local ok=scheduler:AddOneShot("v3_combat_kills_notices",math.max(50,nextAt-C:NowMs()),function()
             self.state.noticeScheduled=false
             local now=C:NowMs();local changed=false
-            for name,row in pairs(self.state.notices) do
-                if row.dueAt<=now then
-                    self.state.notices[name]=nil;self.state.noticeCount=math.max(0,self.state.noticeCount-1)
-                    changed=CreditDeath(self.state,name,nil,nil,nil,row.at,"death_notice",nil,nil,
-                        {kind="death_notice",subjectName=name,receivedAt=row.at,transport="private"}) or changed
-                end
+            local row=self.state.firstNotice
+            while row and row.dueAt<=now do
+                RemoveNotice(self.state,row)
+                changed=CreditDeath(self.state,row.name,nil,nil,nil,row.at,"death_notice",nil,nil,
+                    {kind="death_notice",subjectName=row.name,receivedAt=row.at,transport="private"}) or changed
+                row=self.state.firstNotice
             end
             if changed then Analytics:NotifyMetricChanged("death_notices") end
             ScheduleNotices(self);return true
@@ -508,13 +617,12 @@ do
             return live or saved or assisted
         end,
         description="统一击杀：明确归属优先，本人野外荣誉辅助补记；排除已知助攻3/12，匹配已确认金额，一对一配对避免重复。",
+        OnDamageEvidence=RecordDamageEvidence,
         OnFact=function(self,fact)
-            -- 首个可见事实建立系统资料证据；伤害热路径只检查一次标记，不为每条伤害安排 Native 采样。
-            if not self.state.systemEvidenceStarted then
-                self.state.systemEvidenceStarted=true
-                if type(Feature.ScheduleSystemKillEvidence)=="function" then Feature:ScheduleSystemKillEvidence("first_combat_fact") end
+            if fact.category=="damage" then
+                return RecordDamageEvidence(self,fact.sourceName,fact.targetName,fact.targetKind,fact.amount,fact.receivedAt,
+                    Analytics:IsSelfActor(C:Trim(fact.sourceName),fact.sourceId))
             end
-            if fact.category=="damage" then return RecordDamage(self.state,fact) end
             local now=At(fact);local victim=TargetName(fact)
             if fact.kind=="kill_notice" and Analytics:IsSelfActor(fact.sourceName,fact.sourceId) then
                 if type(Feature.ScheduleSystemKillEvidence)=="function" then Feature:ScheduleSystemKillEvidence("self_kill_notice") end
@@ -540,13 +648,14 @@ do
                 if last and now-last.at<1200 then Evidence(fact,"notice","duplicate_death",victim);return false end
                 if self.state.notices[victim] then Evidence(fact,"notice","duplicate_notice",victim);return false end
                 if self.state.noticeCount<512 then
-                    self.state.notices[victim]={at=now,dueAt=now+1500};self.state.noticeCount=self.state.noticeCount+1
+                    local pending=QueueNotice(self.state,victim,now)
                     if ScheduleNotices(self) then Evidence(fact,"notice","notice_waiting",victim);return false end
                     Evidence(fact,"notice","notice_schedule_failed",victim)
-                    self.state.notices[victim]=nil;self.state.noticeCount=self.state.noticeCount-1
+                    RemoveNotice(self.state,pending)
                 end
             end
-            if self.state.notices[victim] then self.state.notices[victim]=nil;self.state.noticeCount=math.max(0,self.state.noticeCount-1) end
+            local pending=self.state.notices[victim]
+            if pending then RemoveNotice(self.state,pending) end
             return CreditDeath(self.state,victim,fact.targetId,fact.kind~="death_notice" and fact.sourceName or nil,AbilityName(fact),now,
                 fact.kind=="death_notice" and "death_notice" or (fact.kind=="kill_notice" and "native_kill_notice" or "direct_death_source"),fact.targetKind,fact.sourceKind,fact)
         end,
@@ -555,7 +664,7 @@ do
             C:QueueEach(evidence.events,function(row)local copy={} for key,value in pairs(row) do copy[key]=value end rows[#rows+1]=copy end)
             for key,value in pairs(evidence.counters) do counters[key]=value end
             return {available=true,scope=Analytics:GetCollectionScope(),events=rows,counters=counters,
-                honorRetained=#self.state.honorReceipts,explicitRetained=#self.state.explicitReceipts,pairingWindowMs=HONOR_WINDOW,
+                honorRetained=self.state.honorReceipts.count,explicitRetained=self.state.explicitReceipts.count,pairingWindowMs=HONOR_WINDOW,
                 evicted=evidence.events.evicted,limit=32,pendingNotices=self.state.noticeCount,trackedTargets=self.state.targetCount,
                 nativeCounter=nativeCounter and {high=nativeCounter.high,at=nativeCounter.at} or nil,
                 coverage="本代明确归属及荣誉辅助判定；已知助攻3/12排除，已确认金额在8秒窗内一对一配对，补记等待1.5秒。未收到、超窗或淘汰事件不能准确还原。"}
@@ -573,7 +682,7 @@ do
             if S.Scheduler then S.Scheduler:RemoveTask("v3_combat_kills_notices") end
             if S.Scheduler then S.Scheduler:RemoveTask("v3_combat_kills_honor") end
             if type(Feature.CancelSystemKillEvidence)=="function" then Feature:CancelSystemKillEvidence() end
-            nativeCounter=nil;self.state.systemEvidenceStarted=nil -- 停止/清空/换范围均切断取证基线，不补采未观测区间。
+            nativeCounter=nil -- 停止/清空/换范围均切断取证基线，不补采未观测区间。
             -- 停用仅释放最近一击和通知任务，五项总览的实时战绩保留；显式清空或换范围才归零。
             if resetKind=="inactive" then Init(self.state);return true end
             local revision=(tonumber(self.state.revision) or 0)+1

@@ -43,6 +43,7 @@ local C = {
     unknownEvidenceCount = 0,
     unknownTypeDropped = 0,
     privateRows = 0,
+    privateUnrelatedFiltered = 0,
     globalRows = 0,
     globalSelfFiltered = 0,
     globalNoIdentitySuppressed = 0, -- 保留历史计数名，现在统计冷路径 journal 行。
@@ -64,11 +65,9 @@ local C = {
     releaseApiMissing = 0,
     releaseCallFailures = 0,
     scopeFiltered = 0,
+    factCategoryFiltered = 0,
     lastPlayerRefreshAt = -1,
     pairDedup = {},
-    pairOrder = {},
-    pairHead = 1,
-    pairSerial = 0,
     pairPendingCount = 0,
     pairMax = 256,
     pairTtlMs = 50,
@@ -181,12 +180,15 @@ function C:DescribeEventType(eventType)
     return row
 end
 
-function C:ParseAmount(eventType, abilityId, damageType, effectType)
-    local descriptor = self:DescribeEventType(eventType)
+local function ParseDescriptorAmount(descriptor, abilityId, damageType, effectType)
     if descriptor.kind == "melee_damage" then return math.abs(tonumber(abilityId) or 0) end
     if descriptor.kind == "spell_damage" or descriptor.kind == "heal" then return math.abs(tonumber(effectType) or 0) end
     if descriptor.kind == "environmental_damage" then return math.abs(tonumber(damageType) or 0) end
     return 0
+end
+
+function C:ParseAmount(eventType, abilityId, damageType, effectType)
+    return ParseDescriptorAmount(self:DescribeEventType(eventType), abilityId, damageType, effectType)
 end
 
 local function NormalizeDemandOptions(options)
@@ -399,7 +401,7 @@ function C:_ReleaseGlobalBridge()
     self.globalActive = false
     self.globalParkedHosts = #retainedLabels
     self.globalHostCoverage = { UI = remaining.UI ~= nil, UIParent = remaining.UIParent ~= nil }
-    self.pairDedup, self.pairOrder, self.pairHead, self.pairPendingCount = {}, {}, 1, 0
+    self.pairDedup, self.pairOldest, self.pairNewest, self.pairPendingCount = {}, nil, nil, 0
     self.journal, self.journalHead = {}, 1
     self.journalDroppedCurrent = 0
     self.releaseApiMissing = self.releaseApiMissing + #retainedLabels
@@ -513,7 +515,7 @@ function C:_MarkInert()
     -- 原生解绑失败仍须撤销旧 Owner；后来新消费者重启不能唤醒被强制清空租约的回调。
     self:_RevokeSubscribers()
     self.globalHostCoverage = { UI = false, UIParent = false }
-    self.pairDedup, self.pairOrder, self.pairHead, self.pairPendingCount = {}, {}, 1, 0
+    self.pairDedup, self.pairOldest, self.pairNewest, self.pairPendingCount = {}, nil, nil, 0
     self.journal, self.journalHead = {}, 1
     self.journalDroppedCurrent = 0
     return true
@@ -538,6 +540,52 @@ function C:AcceptsTransport(options, transport)
 end
 local AcceptsTransport = function(options, transport) return C:AcceptsTransport(options, transport) end
 
+-- 死亡入口和未识别类型还承担诊断取证，始终走完整归一化。
+local FILTERABLE_FACT_CATEGORY = { damage=true, heal=true, aura=true, miss=true }
+
+function C:_RebuildFactInterest()
+    local privateCategories, globalCategories = {}, {}
+    local privateWildcard, globalWildcard, allCount = false, false, 0
+    local targetKindOnly = true
+    for _, row in pairs(self.subscribers) do
+        if not row.damageTargetKindOnly then targetKindOnly = false end
+        local all = row.options.scope == "all"
+        if all then allCount = allCount + 1 end
+        if row.factInterest == nil then
+            privateWildcard = true
+            if all then globalWildcard = true end
+        else
+            for category in pairs(row.factInterest) do
+                privateCategories[category] = true
+                if all then globalCategories[category] = true end
+            end
+        end
+    end
+    self.privateFactInterest = (not privateWildcard and self.subscriberCount > 0) and privateCategories or nil
+    self.globalFactInterest = (not globalWildcard and allCount > 0) and globalCategories or nil
+    self.globalScopeFilteredPerFact = self.subscriberCount - allCount
+    self.privateDamageTargetKindOnly = targetKindOnly and allCount == 0 and self.subscriberCount > 0
+end
+
+-- 可选的原始事实兴趣。未声明的消费者保持完整覆盖；提交活动指标计划后同步更新，不重开原生桥或清镜像。
+function C:SetFactInterest(owner, categories, damageOptions)
+    local row = self.subscribers[owner]
+    if row == nil or (categories ~= nil and type(categories) ~= "table") then return false end
+    local interest
+    if categories ~= nil then
+        interest = {}
+        for category in pairs(FILTERABLE_FACT_CATEGORY) do
+            if categories[category] == true then interest[category] = true end
+        end
+    end
+    row.factInterest = interest
+    local damage = interest and interest.damage and type(damageOptions) == "table" and damageOptions
+    row.damageObserver = damage and type(damage.observe) == "function" and damage.observe or nil
+    row.damageTargetKindOnly = row.damageObserver ~= nil or (damage and damage.targetKindOnly == true)
+    self:_RebuildFactInterest()
+    return true
+end
+
 local function BuildSignature(unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5)
     local sep = "\31"
     return tostring(unitId or "") .. sep .. tostring(eventType or "") .. sep
@@ -549,144 +597,76 @@ local function BuildSignature(unitId, eventType, sourceName, targetName, ability
         .. tostring(more4 or "") .. sep .. tostring(more5 or "")
 end
 
-local function CompactPairOrder(bus)
-    if bus.pairHead <= 256 or bus.pairHead <= (#bus.pairOrder / 2) then return end
-    local compact = {}
-    for index = bus.pairHead, #bus.pairOrder do
-        local token = bus.pairOrder[index]
-        if token ~= nil and token.active == true then compact[#compact + 1] = token end
+-- 每个签名按宿主分别排队，镜像只从对端队首取出。全局链负责按到达顺序过期/限容，也能直接移除中间已配对的记录。
+-- 每条活跃记录同时挂在两个索引中。无论配对、过期还是驱逐，移除的都是该记录所在宿主队首。
+local function RemovePairToken(bus, token)
+    local hosts = bus.pairDedup[token.key]
+    local queue = hosts[token.host]
+    queue.first = token.nextOnHost
+    if queue.first == nil then
+        queue.last = nil
+        hosts[token.host] = nil
+        if next(hosts) == nil then bus.pairDedup[token.key] = nil end
     end
-    bus.pairOrder, bus.pairHead = compact, 1
+
+    local older, newer = token.older, token.newer
+    if older ~= nil then older.newer = newer else bus.pairOldest = newer end
+    if newer ~= nil then newer.older = older else bus.pairNewest = older end
+    bus.pairPendingCount = bus.pairPendingCount - 1
 end
 
-local function AdvancePairHead(bus)
-    local head = math.max(1, tonumber(bus.pairHead) or 1)
-    while head <= #bus.pairOrder do
-        local token = bus.pairOrder[head]
-        if token ~= nil and token.active == true then break end
-        head = head + 1
-    end
-    bus.pairHead = head
-    if head > #bus.pairOrder then
-        bus.pairOrder, bus.pairHead = {}, 1
-        return
-    end
-    CompactPairOrder(bus)
-end
-
-local function QueueHasActive(queue)
-    if type(queue) ~= "table" then return false end
-    local head = math.max(1, tonumber(queue.head) or 1)
-    for index = head, #queue do
-        local token = queue[index]
-        if token ~= nil and token.active == true then return true end
-    end
-    return false
-end
-
-local function EntryHasActive(entry)
-    if type(entry) ~= "table" or type(entry.hosts) ~= "table" then return false end
-    for _, queue in pairs(entry.hosts) do if QueueHasActive(queue) then return true end end
-    return false
-end
-
-local function PopMatchingToken(bus, queue, now)
-    if type(queue) ~= "table" then return nil end
-    local ttl = math.max(1, tonumber(bus.pairTtlMs) or 50)
-    local head = math.max(1, tonumber(queue.head) or 1)
-    while head <= #queue do
-        local token = queue[head]
-        head = head + 1
-        queue.head = head
-        if token ~= nil and token.active == true then
-            local age = now - (tonumber(token.at) or 0)
-            if age <= ttl and age >= 0 then
-                token.active = false
-                bus.pairPendingCount = math.max(0, (tonumber(bus.pairPendingCount) or 0) - 1)
-                return token
-            end
-            token.active = false
-            bus.pairPendingCount = math.max(0, (tonumber(bus.pairPendingCount) or 0) - 1)
-            bus.globalCrossHostEvicted = bus.globalCrossHostEvicted + 1
-        end
-    end
-    return nil
-end
-
-local function ExpireOldestPairTokens(bus, now)
-    local ttl = math.max(1, tonumber(bus.pairTtlMs) or 50)
-    local head = math.max(1, tonumber(bus.pairHead) or 1)
-    while head <= #bus.pairOrder do
-        local token = bus.pairOrder[head]
-        if token == nil or token.active ~= true then
-            head = head + 1
-        else
-            local age = now - (tonumber(token.at) or 0)
-            if age <= ttl then break end
-            token.active = false
-            bus.pairPendingCount = math.max(0, (tonumber(bus.pairPendingCount) or 0) - 1)
-            bus.globalCrossHostEvicted = bus.globalCrossHostEvicted + 1
-            local entry = bus.pairDedup[token.key]
-            if EntryHasActive(entry) ~= true then bus.pairDedup[token.key] = nil end
-            head = head + 1
-        end
-    end
-    bus.pairHead = head
-    AdvancePairHead(bus)
-end
-
-local function EvictOldestPairToken(bus)
-    while bus.pairHead <= #bus.pairOrder do
-        local token = bus.pairOrder[bus.pairHead]
-        bus.pairHead = bus.pairHead + 1
-        if token ~= nil and token.active == true then
-            token.active = false
-            bus.pairPendingCount = math.max(0, (tonumber(bus.pairPendingCount) or 0) - 1)
-            bus.globalCrossHostEvicted = bus.globalCrossHostEvicted + 1
-            local entry = bus.pairDedup[token.key]
-            if EntryHasActive(entry) ~= true then bus.pairDedup[token.key] = nil end
-            AdvancePairHead(bus)
-            return true
-        end
-    end
-    CompactPairOrder(bus)
-    return false
+local function EvictPairToken(bus, token)
+    RemovePairToken(bus, token)
+    bus.globalCrossHostEvicted = bus.globalCrossHostEvicted + 1
 end
 
 function C:_IsCrossHostDuplicate(hostLabel, signature, now)
     hostLabel = tostring(hostLabel or "")
     now = tonumber(now) or NowMs()
-    ExpireOldestPairTokens(self, now)
-    local entry = self.pairDedup[signature]
-    if type(entry) ~= "table" then
-        entry = { hosts = {} }
-        self.pairDedup[signature] = entry
+    local ttl = math.max(1, tonumber(self.pairTtlMs) or 50)
+    while self.pairOldest ~= nil do
+        if now - self.pairOldest.at <= ttl then break end
+        EvictPairToken(self, self.pairOldest)
     end
 
-    -- 跨宿主用 FIFO token 逐次配对；单槽 map 会漏掉 UI,UI,UIParent,UIParent 的第四条镜像。
-    for otherHost, queue in pairs(entry.hosts) do
-        if otherHost ~= hostLabel then
-            local token = PopMatchingToken(self, queue, now)
-            if token ~= nil then
-                self.globalCrossHostDuplicates = self.globalCrossHostDuplicates + 1
-                if EntryHasActive(entry) ~= true then self.pairDedup[signature] = nil end
-                AdvancePairHead(self)
-                return true
+    local hosts = self.pairDedup[signature]
+    if hosts ~= nil then
+        for otherHost, queue in pairs(hosts) do
+            if otherHost ~= hostLabel then
+                while queue.first ~= nil do
+                    local token = queue.first
+                    local age = now - token.at
+                    if age >= 0 and age <= ttl then
+                        RemovePairToken(self, token)
+                        self.globalCrossHostDuplicates = self.globalCrossHostDuplicates + 1
+                        return true
+                    end
+                    EvictPairToken(self, token)
+                end
             end
         end
     end
 
-    while (tonumber(self.pairPendingCount) or 0) >= self.pairMax do
-        if EvictOldestPairToken(self) ~= true then break end
+    while self.pairPendingCount >= self.pairMax and self.pairOldest ~= nil do
+        EvictPairToken(self, self.pairOldest)
     end
-    self.pairSerial = self.pairSerial + 1
-    local token = { key = signature, host = hostLabel, at = now, serial = self.pairSerial, active = true }
-    local queue = entry.hosts[hostLabel]
-    if type(queue) ~= "table" then queue = { head = 1 }; entry.hosts[hostLabel] = queue end
-    queue[#queue + 1] = token
-    self.pairOrder[#self.pairOrder + 1] = token
-    self.pairPendingCount = (tonumber(self.pairPendingCount) or 0) + 1
-    CompactPairOrder(self)
+    -- 限容驱逐可能删掉本签名的最后一条旧记录；此处重新取索引，保证新记录可被对端发现。
+    hosts = self.pairDedup[signature]
+    if hosts == nil then
+        hosts = {}
+        self.pairDedup[signature] = hosts
+    end
+    local queue = hosts[hostLabel]
+    if queue == nil then
+        queue = {}
+        hosts[hostLabel] = queue
+    end
+    local token = { key = signature, host = hostLabel, at = now, older = self.pairNewest }
+    if queue.last ~= nil then queue.last.nextOnHost = token else queue.first = token end
+    queue.last = token
+    if self.pairNewest ~= nil then self.pairNewest.newer = token else self.pairOldest = token end
+    self.pairNewest = token
+    self.pairPendingCount = self.pairPendingCount + 1
     return false
 end
 
@@ -746,6 +726,7 @@ function C:_FlushPreIdentityJournal(now)
     self:_DropExpiredJournal(now)
     local head, last = math.max(1, tonumber(self.journalHead) or 1), #self.journal
     if head > last then self.journal, self.journalHead = {}, 1; return true, 0 end
+    local pairing = self.pairDedup
     local replayed = 0
     for index = head, last do
         local row = self.journal[index]
@@ -753,6 +734,11 @@ function C:_FlushPreIdentityJournal(now)
             if now - (tonumber(row.at) or 0) <= self.journalTtlMs then
                 self:_ProcessGlobalCombat(row.host, row.at, unpack(row.args or {}))
                 replayed = replayed + 1
+                -- 分发可同步释放全局桥。旧回放不能触及新租约的日志或为当前事件留配对记录。
+                if self.pairDedup ~= pairing then
+                    self.journalReplayed = self.journalReplayed + replayed
+                    return false, "global_bridge_changed"
+                end
             else
                 self.journalDropped = self.journalDropped + 1
                 self.journalDroppedCurrent = self.journalDroppedCurrent + 1
@@ -786,12 +772,13 @@ function C:_OnGlobalCombat(hostLabel, unitId, eventType, sourceName, targetName,
             return self:_JournalGlobal(hostLabel, now, unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5)
         end
     end
-    self:_FlushPreIdentityJournal(now)
+    local flushed, err = self:_FlushPreIdentityJournal(now)
+    if flushed ~= true then return false, err end
     return self:_ProcessGlobalCombat(hostLabel, now, unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5)
 end
 
-function C:_NormalizeCombatFact(transport, unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5, receivedAt)
-    local descriptor = self:DescribeEventType(eventType)
+function C:_NormalizeCombatFact(transport, unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5, receivedAt, descriptor)
+    descriptor = descriptor or self:DescribeEventType(eventType)
     self.sequence = self.sequence + 1
     local fact = {
         schemaVersion = 1,
@@ -801,7 +788,7 @@ function C:_NormalizeCombatFact(transport, unitId, eventType, sourceName, target
         kind = descriptor.kind,
         category = descriptor.category,
         environmental = descriptor.environmental == true,
-        amount = self:ParseAmount(eventType, abilityId, damageType, effectType),
+        amount = ParseDescriptorAmount(descriptor, abilityId, damageType, effectType),
         sourceName = Trim(sourceName),
         targetName = Trim(targetName),
         abilityName = Trim(abilityName),
@@ -826,18 +813,24 @@ function C:_NormalizeCombatFact(transport, unitId, eventType, sourceName, target
         self:_RecordUnrecognizedFact(fact)
     end
     if Identity ~= nil and type(Identity.ResolveCombatEndpoint) == "function" then
-        local binding = Identity:ResolveCombatEndpoint(unitId, fact.sourceName, fact.targetName)
+        -- 仅当所有本人消费者均无需攻击者类型时，跳过其详细资料读取。伤害目标、死亡及其它消费者仍按原口径验证。
+        local targetOnly = descriptor.category == "damage" and self.privateDamageTargetKindOnly and TransportIsPrivate(transport)
+        local binding = Identity:ResolveCombatEndpoint(unitId, fact.sourceName, fact.targetName, targetOnly and "target" or true)
         if binding ~= nil then
             fact.boundRole = binding.role
             fact.boundConfidence = binding.confidence
-            if binding.role == "source" then fact.sourceId = binding.id else fact.targetId = binding.id end
-            -- UnitIdentity 拥有显式 kind 读取并按稳定 ID 缓存；CombatFact 携带已验证事实，避免各消费者重复
-            -- GetUnitInfoById 或私建 PLAYER/NPC 逻辑。
-            if type(Identity.GetById) == "function" then
+            local kind
+            -- 类型由 UnitIdentity 验证。兼容只返回名称绑定的旧服务。
+            if binding.kindChecked == true then
+                kind = binding.kind
+            elseif (not targetOnly or binding.role == "target") and type(Identity.GetById) == "function" then
                 local info = Identity:GetById(binding.id, { includeKind = true })
-                if type(info) == "table" and info.kindReliable == true then
-                    if binding.role == "source" then fact.sourceKind = info.kind else fact.targetKind = info.kind end
-                end
+                if type(info) == "table" and info.kindReliable == true then kind = info.kind end
+            end
+            if binding.role == "source" then
+                fact.sourceId, fact.sourceKind = binding.id, kind
+            else
+                fact.targetId, fact.targetKind = binding.id, kind
             end
         end
     end
@@ -879,6 +872,8 @@ function C:_RevokeSubscribers()
         self.subscriberTombstones = self.subscriberTombstones + 1
     end
     self.subscribers, self.subscriberCount = {}, 0
+    self.privateFactInterest, self.globalFactInterest, self.globalScopeFilteredPerFact = nil, nil, 0
+    self.privateDamageTargetKindOnly = false
     self:_CompactSubscriberOrder()
 end
 
@@ -895,6 +890,55 @@ local function AcquireCallbackFrame(depth)
     return frame
 end
 
+local function InvokeConsumer(row, owner, fact, callbackFrame)
+    local token = S.PerformanceMonitor and S.PerformanceMonitor:Begin(row.performanceLabel or "combat_fact:consumer", row.label or "combat") or nil
+    if row.damageObserver and fact.category == "damage" then
+        -- 此观察者只能读取命中的标量，无法修改借用事实的字段。其它消费者仍取得完整事实。
+        local ok, err = pcall(row.damageObserver, owner, fact.sourceName, fact.sourceId, fact.targetName, fact.targetId,
+            fact.targetKind, fact.amount, fact.receivedAt)
+        if S.PerformanceMonitor ~= nil then S.PerformanceMonitor:End(token) end
+        return ok, err
+    end
+    -- CombatFact 是借用且不可变；捕获主要语义字段，防止异常消费者污染后续消费者，也避免每条
+    -- all-scope 行 DeepCopy。
+    local schemaVersion, sequence, receivedAt = fact.schemaVersion, fact.sequence, fact.receivedAt
+    local transport, kind, category, amount = fact.transport, fact.kind, fact.category, fact.amount
+    local sourceName, targetName, sourceId, targetId = fact.sourceName, fact.targetName, fact.sourceId, fact.targetId
+    local sourceKind, targetKind = fact.sourceKind, fact.targetKind
+    local abilityName, environmental = fact.abilityName, fact.environmental
+    local boundRole, boundConfidence = fact.boundRole, fact.boundConfidence
+    local rawUnitId, rawEventType, rawAbilityId = fact.rawUnitId, fact.rawEventType, fact.rawAbilityId
+    local rawDamageType, rawEffectType, rawIsActive = fact.rawDamageType, fact.rawEffectType, fact.rawIsActive
+    local rawMore1, rawMore2, rawMore3, rawMore4, rawMore5 = fact.rawMore1, fact.rawMore2, fact.rawMore3, fact.rawMore4, fact.rawMore5
+    local subjectName = fact.subjectName
+    local rawNotice2, rawNotice3, rawNotice4, rawNotice5 = fact.rawNotice2, fact.rawNotice3, fact.rawNotice4, fact.rawNotice5
+    local auraType, auraId, auraName, auraEvidence = fact.auraType, fact.auraId, fact.auraName, fact.auraEvidence
+    callbackFrame.callback, callbackFrame.owner, callbackFrame.fact = row.callback, owner, fact
+    local ok, err = xpcall(callbackFrame.invoke, S.SafeTraceback)
+    -- 借用的 callback/owner/fact 无论成功或抛错都立即归还；Stop/退订不能让工作帧延长旧消费者生命周期。
+    callbackFrame.callback, callbackFrame.owner, callbackFrame.fact = nil, nil, nil
+    if S.PerformanceMonitor ~= nil then S.PerformanceMonitor:End(token) end
+    local mutated = fact.schemaVersion ~= schemaVersion or fact.sequence ~= sequence or fact.receivedAt ~= receivedAt
+        or fact.transport ~= transport or fact.kind ~= kind or fact.category ~= category or fact.amount ~= amount
+        or fact.sourceName ~= sourceName or fact.targetName ~= targetName or fact.sourceId ~= sourceId or fact.targetId ~= targetId
+        or fact.sourceKind ~= sourceKind or fact.targetKind ~= targetKind
+        or fact.abilityName ~= abilityName or fact.environmental ~= environmental or fact.boundRole ~= boundRole or fact.boundConfidence ~= boundConfidence
+        or fact.rawUnitId ~= rawUnitId or fact.rawEventType ~= rawEventType or fact.rawAbilityId ~= rawAbilityId
+        or fact.rawDamageType ~= rawDamageType or fact.rawEffectType ~= rawEffectType or fact.rawIsActive ~= rawIsActive
+        or fact.rawMore1 ~= rawMore1 or fact.rawMore2 ~= rawMore2 or fact.rawMore3 ~= rawMore3 or fact.rawMore4 ~= rawMore4 or fact.rawMore5 ~= rawMore5
+        or fact.subjectName ~= subjectName or fact.rawNotice2 ~= rawNotice2 or fact.rawNotice3 ~= rawNotice3
+        or fact.rawNotice4 ~= rawNotice4 or fact.rawNotice5 ~= rawNotice5
+        or fact.auraType ~= auraType or fact.auraId ~= auraId or fact.auraName ~= auraName or fact.auraEvidence ~= auraEvidence
+    if mutated then
+        C.factMutationErrors = C.factMutationErrors + 1
+        RestorePrimaryFact(fact, schemaVersion, sequence, receivedAt, transport, kind, category, amount, sourceName, targetName, sourceId, targetId, sourceKind, targetKind, abilityName, environmental, boundRole, boundConfidence)
+        RestoreRawFact(fact, rawUnitId, rawEventType, rawAbilityId, rawDamageType, rawEffectType, rawIsActive, rawMore1, rawMore2, rawMore3, rawMore4, rawMore5, subjectName, rawNotice2, rawNotice3, rawNotice4, rawNotice5)
+        fact.auraType, fact.auraId, fact.auraName, fact.auraEvidence = auraType, auraId, auraName, auraEvidence
+        EmitRateLimited("error", "COMBAT_FACT_MUTATED", "战斗事实消费者修改了共享 CombatFact，已恢复全部公开事实字段", { consumer = tostring(row.label or "unknown"), sequence = tostring(sequence or "?") })
+    end
+    return ok, err
+end
+
 function C:_DispatchFact(fact)
     self.received = self.received + 1
     local delivered = 0
@@ -908,48 +952,11 @@ function C:_DispatchFact(fact)
             if AcceptsTransport(row.options, fact.transport) ~= true then
                 self.scopeFiltered = self.scopeFiltered + 1
             else
-            -- CombatFact 是借用且不可变；捕获主要语义字段，防止异常消费者污染后续消费者，也避免每条
-            -- all-scope 行 DeepCopy。
-            local schemaVersion, sequence, receivedAt = fact.schemaVersion, fact.sequence, fact.receivedAt
-            local transport, kind, category, amount = fact.transport, fact.kind, fact.category, fact.amount
-            local sourceName, targetName, sourceId, targetId = fact.sourceName, fact.targetName, fact.sourceId, fact.targetId
-            local sourceKind, targetKind = fact.sourceKind, fact.targetKind
-            local abilityName, environmental = fact.abilityName, fact.environmental
-            local boundRole, boundConfidence = fact.boundRole, fact.boundConfidence
-            local rawUnitId, rawEventType, rawAbilityId = fact.rawUnitId, fact.rawEventType, fact.rawAbilityId
-            local rawDamageType, rawEffectType, rawIsActive = fact.rawDamageType, fact.rawEffectType, fact.rawIsActive
-            local rawMore1, rawMore2, rawMore3, rawMore4, rawMore5 = fact.rawMore1, fact.rawMore2, fact.rawMore3, fact.rawMore4, fact.rawMore5
-            local subjectName = fact.subjectName
-            local rawNotice2, rawNotice3, rawNotice4, rawNotice5 = fact.rawNotice2, fact.rawNotice3, fact.rawNotice4, fact.rawNotice5
-            local auraType, auraId, auraName, auraEvidence = fact.auraType, fact.auraId, fact.auraName, fact.auraEvidence
-            local token = S.PerformanceMonitor and S.PerformanceMonitor:Begin(row.performanceLabel or "combat_fact:consumer", row.label or "combat") or nil
-            callbackFrame.callback, callbackFrame.owner, callbackFrame.fact = row.callback, owner, fact
-            local ok, err = xpcall(callbackFrame.invoke, S.SafeTraceback)
-            -- 借用的 callback/owner/fact 无论成功或抛错都立即归还；Stop/退订不能让工作帧延长旧消费者生命周期。
-            callbackFrame.callback, callbackFrame.owner, callbackFrame.fact = nil, nil, nil
-            if S.PerformanceMonitor ~= nil then S.PerformanceMonitor:End(token) end
-            local mutated = fact.schemaVersion ~= schemaVersion or fact.sequence ~= sequence or fact.receivedAt ~= receivedAt
-                or fact.transport ~= transport or fact.kind ~= kind or fact.category ~= category or fact.amount ~= amount
-                or fact.sourceName ~= sourceName or fact.targetName ~= targetName or fact.sourceId ~= sourceId or fact.targetId ~= targetId
-                or fact.sourceKind ~= sourceKind or fact.targetKind ~= targetKind
-                or fact.abilityName ~= abilityName or fact.environmental ~= environmental or fact.boundRole ~= boundRole or fact.boundConfidence ~= boundConfidence
-                or fact.rawUnitId ~= rawUnitId or fact.rawEventType ~= rawEventType or fact.rawAbilityId ~= rawAbilityId
-                or fact.rawDamageType ~= rawDamageType or fact.rawEffectType ~= rawEffectType or fact.rawIsActive ~= rawIsActive
-                or fact.rawMore1 ~= rawMore1 or fact.rawMore2 ~= rawMore2 or fact.rawMore3 ~= rawMore3 or fact.rawMore4 ~= rawMore4 or fact.rawMore5 ~= rawMore5
-                or fact.subjectName ~= subjectName or fact.rawNotice2 ~= rawNotice2 or fact.rawNotice3 ~= rawNotice3
-                or fact.rawNotice4 ~= rawNotice4 or fact.rawNotice5 ~= rawNotice5
-                or fact.auraType ~= auraType or fact.auraId ~= auraId or fact.auraName ~= auraName or fact.auraEvidence ~= auraEvidence
-            if mutated then
-                self.factMutationErrors = self.factMutationErrors + 1
-                RestorePrimaryFact(fact, schemaVersion, sequence, receivedAt, transport, kind, category, amount, sourceName, targetName, sourceId, targetId, sourceKind, targetKind, abilityName, environmental, boundRole, boundConfidence)
-                RestoreRawFact(fact, rawUnitId, rawEventType, rawAbilityId, rawDamageType, rawEffectType, rawIsActive, rawMore1, rawMore2, rawMore3, rawMore4, rawMore5, subjectName, rawNotice2, rawNotice3, rawNotice4, rawNotice5)
-                fact.auraType, fact.auraId, fact.auraName, fact.auraEvidence = auraType, auraId, auraName, auraEvidence
-                EmitRateLimited("error", "COMBAT_FACT_MUTATED", "战斗事实消费者修改了共享 CombatFact，已恢复全部公开事实字段", { consumer = tostring(row.label or "unknown"), sequence = tostring(sequence or "?") })
-            end
-            if ok then delivered = delivered + 1 else
-                self.callbackErrors = self.callbackErrors + 1
-                EmitRateLimited("error", "COMBAT_CONSUMER_CALLBACK_FAILED", "战斗事实消费者回调失败", { consumer = tostring(row.label or "unknown"), error = tostring(err) })
-            end
+                local ok, err = InvokeConsumer(row, owner, fact, callbackFrame)
+                if ok then delivered = delivered + 1 else
+                    self.callbackErrors = self.callbackErrors + 1
+                    EmitRateLimited("error", "COMBAT_CONSUMER_CALLBACK_FAILED", "战斗事实消费者回调失败", { consumer = tostring(row.label or "unknown"), error = tostring(err) })
+                end
             end
         end
     end
@@ -962,7 +969,29 @@ end
 function C:_OnCombatRaw(transport, unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5, receivedAt)
     -- 此处再查 running，覆盖 journal 回放和停放宿主等内部入口，释放租约后不能继续派发。
     if self.running ~= true then return 0 end
-    local fact = self:_NormalizeCombatFact(transport, unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5, receivedAt)
+    local descriptor = self:DescribeEventType(eventType)
+    local isPrivate = TransportIsPrivate(transport)
+    -- 私有宿主仍可能收到旁人的战斗行。仅 SELF 需求时在身份 Native 查询和事实分配前退出；
+    -- 死亡类、姓名缺失或本人身份未就绪都保留原路径，不能用“未知”当作确定无关。
+    if isPrivate and self.globalActive ~= true and self.globalScopeFilteredPerFact == self.subscriberCount
+        and descriptor.category ~= "death"
+        and Identity and type(Identity.IsPlayerIdentityReady) == "function" and Identity:IsPlayerIdentityReady() == true
+        and type(Identity.IsPlayerName) == "function" and Trim(sourceName) ~= "" and Trim(targetName) ~= ""
+        and not Identity:IsPlayerName(sourceName) and not Identity:IsPlayerName(targetName) then
+        self.privateUnrelatedFiltered = self.privateUnrelatedFiltered + 1
+        return 0
+    end
+    local interest = self.privateFactInterest
+    if not isPrivate then interest = self.globalFactInterest end
+    if interest ~= nil and FILTERABLE_FACT_CATEGORY[descriptor.category] and not interest[descriptor.category] then
+        -- 到达这里的全局行已逐条配对。保留接收序号和范围计数，只跳过无下游需求的事实和身份读取。
+        self.sequence = self.sequence + 1
+        self.received = self.received + 1
+        self.factCategoryFiltered = self.factCategoryFiltered + 1
+        if not isPrivate then self.scopeFiltered = self.scopeFiltered + self.globalScopeFilteredPerFact end
+        return 0
+    end
+    local fact = self:_NormalizeCombatFact(transport, unitId, eventType, sourceName, targetName, abilityId, abilityName, damageType, effectType, isActive, more, more2, more3, more4, more5, receivedAt, descriptor)
     return self:_DispatchFact(fact)
 end
 
@@ -1098,9 +1127,12 @@ function C:Subscribe(owner, callback, options)
     end
     existing.active = true
     existing.callback = callback
+    existing.damageObserver = nil
+    existing.damageTargetKindOnly = nil
     existing.options = NormalizeDemandOptions(options)
     existing.label = tostring((type(owner) == "table" and (owner.Id or owner.id or owner.Name or owner.name)) or owner or token)
     existing.performanceLabel = "combat_fact:" .. existing.label
+    self:_RebuildFactInterest()
     return true
 end
 
@@ -1117,6 +1149,7 @@ function C:Unsubscribe(owner)
         row.active = false
         self.subscriberTombstones = self.subscriberTombstones + 1
         self.subscriberCount = math.max(0, self.subscriberCount - 1)
+        self:_RebuildFactInterest()
         self:_CompactSubscriberOrder()
     end
     return true
@@ -1137,6 +1170,7 @@ function C:GetHealth()
         globalParkedHosts = tonumber(self.globalParkedHosts) or 0,
         scope = NeedsAll(self) and "all" or (self.subscriberCount > 0 and "self" or "none"),
         scopeFiltered = self.scopeFiltered,
+        factCategoryFiltered = self.factCategoryFiltered,
         releaseApiMissing = self.releaseApiMissing,
         releaseCallFailures = self.releaseCallFailures,
         stopFailures = self.stopFailures,
@@ -1148,6 +1182,7 @@ function C:GetHealth()
         received = self.received,
         delivered = self.delivered,
         privateRows = self.privateRows,
+        privateUnrelatedFiltered = self.privateUnrelatedFiltered,
         globalRows = self.globalRows,
         globalSelfFiltered = self.globalSelfFiltered,
         globalNoIdentitySuppressed = self.globalNoIdentitySuppressed,

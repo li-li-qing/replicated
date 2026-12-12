@@ -29,7 +29,10 @@ P.calibrationMode = P.calibrationMode == true
 P.panels = P.panels or {}
 P.bindings = P.bindings or {}
 P.candidates = P.candidates or {}
+P.candidateSlots = P.candidateSlots or {}
+P.candidatePanels = P.candidatePanels or {}
 P.displayRows = P.displayRows or {}
+P.slotRows = P.slotRows or {}
 P.activePanels = P.activePanels or {}
 P.rosterCount = tonumber(P.rosterCount) or 0
 P.selfSlot = P.selfSlot or nil
@@ -40,6 +43,7 @@ P.activeOwner = P.activeOwner or {}
 local SLOTS_PER_PANEL = 50
 local HALF_COLS, HALF_ROWS, HALF_SLOTS = 5, 5, 25
 local DEFAULT_PANEL_WIDTH, DEFAULT_PANEL_HEIGHT = 340, 400
+local DEFAULT_COLOR = { r=1, g=0.2, b=0.2, a=0.9 }
 local function N(value, fallback) return tonumber(value) or tonumber(fallback) or 0 end
 local function FeatureEnabled() return S.FeatureRuntime ~= nil and S.FeatureRuntime:IsEnabled(FEATURE_ID) == true end
 local function Settings()
@@ -84,6 +88,80 @@ local function NewColorDrawable(parent, layer)
     if parent == nil or type(parent.CreateColorDrawable) ~= "function" then return nil end
     local ok, drawable = pcall(function() return parent:CreateColorDrawable(1, 1, 1, 1, layer or "overlay") end)
     return ok and drawable or nil
+end
+
+local function LayoutRevision()
+    local layout = S.Layout
+    if layout and type(layout.GetUiEnvironmentRevision) == "function" then return layout:GetUiEnvironmentRevision() end
+    return layout and N(layout.metricsRevision) or 0
+end
+
+local function AppliedVisual(panel, revision)
+    local applied = panel.appliedVisual
+    if applied and (panel.visualRevision ~= revision or panel.visualGeneration ~= S.Generation or panel.visualParent ~= UIParent) then
+        -- 定位和动画可先于布局/名单发布到达；先失效旧表现，不在动画中写几何。
+        local ui = S.UI
+        if type(ui.InvalidateNativeState) == "function" then
+            for widget in pairs(applied) do ui:InvalidateNativeState(widget) end
+        end
+        applied = nil
+    end
+    if applied == nil then
+        applied = {}
+        panel.appliedVisual = applied
+        panel.visualRevision, panel.visualGeneration, panel.visualParent = revision, S.Generation, UIParent
+    end
+    return applied
+end
+
+local function VisualState(applied, widget)
+    local state = applied[widget]
+    if state == nil then state = {}; applied[widget] = state end
+    return state
+end
+
+local function ApplyVisible(applied, widget, value, panelShown, owner)
+    if widget == nil then return end
+    local ui = S.UI
+    if type(ui.EnsureVisible) ~= "function" then ui:SetVisible(widget, value, owner); return end
+    local state = VisualState(applied, widget)
+    if state.visible == value and (not state.verifyVisible or not panelShown) then return end
+    local accepted = ui:EnsureVisible(widget, value, owner)
+    local actual, known
+    if type(ui.NativeVisibleReadback) == "function" then actual, known = ui:NativeVisibleReadback(widget) end
+    if known == true and actual ~= value then
+        -- Show(false) 也能返回最终布尔值。只有读回不一致时撤销框架的确认，确保隐藏祖先下仍会重试。
+        if type(ui.InvalidateNativeState) == "function" then ui:InvalidateNativeState(widget, "visible") end
+        accepted = false
+    end
+    if accepted == true then
+        state.visible = value
+        -- 隐藏父窗可能让局部可见性无法确认，父窗重现后补一次读回。
+        state.verifyVisible = not known and type(ui.NativeVisibleReadback) == "function" and type(widget.IsVisible) == "function"
+    else
+        state.visible, state.verifyVisible = nil, nil
+    end
+end
+
+local function ApplyColor(applied, widget, r, g, b, a, owner)
+    if widget == nil then return end
+    local ui = S.UI
+    if type(ui.EnsureColor) ~= "function" then ui:SetColor(widget, r, g, b, a, owner); return end
+    local state = VisualState(applied, widget)
+    if state.red == r and state.green == g and state.blue == b and state.alpha == a then return end
+    if ui:EnsureColor(widget, r, g, b, a, owner) == true then
+        state.red, state.green, state.blue, state.alpha = r, g, b, a
+    else
+        state.red, state.green, state.blue, state.alpha = nil, nil, nil, nil
+    end
+end
+
+local function ApplyText(applied, widget, text, owner)
+    local ui = S.UI
+    if type(ui.EnsureText) ~= "function" then ui:SetText(widget, text, owner); return end
+    local state = VisualState(applied, widget)
+    if state.text == text then return end
+    state.text = ui:EnsureText(widget, text, owner) == true and text or nil
 end
 
 function P:MakePanel(id)
@@ -160,6 +238,8 @@ function P:MakePanel(id)
             panel.geometryUnitScale, panel.dragViewport = nil, nil
             return false
         end
+        -- Native 移动会绕过布局缓存，拖动结束要允许恢复原有已提交矩形。
+        panel.appliedLayout = nil
         panel.moving = true
         return true
     end, "v3_healer_raid_drag_start_" .. tostring(id))
@@ -231,7 +311,40 @@ function P:LayoutPanel(id)
         geometry = type(raid) == "table" and raid.geometry or { x=(id == "B") and 360 or 0, y=140, width=DEFAULT_PANEL_WIDTH, height=DEFAULT_PANEL_HEIGHT }
     end
     if type(geometry) ~= "table" then return false end
+    local panelX, panelY = N(geometry.x), N(geometry.y)
     local width, height = math.max(120, N(geometry.width, DEFAULT_PANEL_WIDTH)), math.max(160, N(geometry.height, DEFAULT_PANEL_HEIGHT))
+    local rankFont = N(settings.rankFontSize, 10)
+    local corner = math.floor(N(settings.rankCorner, 2))
+    local rankOffsetX, rankOffsetY = N(settings.rankOffsetX, 1), N(settings.rankOffsetY, 1)
+    local revision = LayoutRevision()
+    local invalidateNative = panel.layoutRevision ~= nil and (panel.layoutRevision ~= revision
+        or panel.layoutGeneration ~= S.Generation or panel.layoutParent ~= UIParent)
+    local previous = panel.appliedLayout
+    if not invalidateNative and previous and previous.x == panelX and previous.y == panelY
+        and previous.width == width and previous.height == height and previous.font == rankFont
+        and previous.corner == corner and previous.offsetX == rankOffsetX and previous.offsetY == rankOffsetY then
+        return true
+    end
+    panel.appliedLayout = nil
+
+    local ui, owner, accepted = S.UI, self.owner, true
+    if invalidateNative then
+        panel.appliedVisual = nil
+        if type(ui.InvalidateNativeState) == "function" then
+            if panel.title ~= nil then ui:InvalidateNativeState(panel.title) end
+            for _, rank in ipairs(panel.ranks) do
+                if rank.style ~= nil then ui:InvalidateNativeState(rank.style) end
+            end
+        end
+    end
+    local function Place(widget, parent, x, y, w, h, font)
+        if widget == nil then return end -- 校准边框和底色为可选 drawable。
+        if invalidateNative and type(ui.InvalidateNativeState) == "function" then ui:InvalidateNativeState(widget) end
+        local anchorOk = ui:EnsureAnchor(widget, parent, x, y, owner)
+        local extentOk = ui:EnsureExtent(widget, w, h, owner)
+        local fontOk = font == nil or ui:EnsureFontSize(widget, font, owner)
+        accepted = accepted and anchorOk == true and extentOk == true and fontOk == true
+    end
     -- 几何常量对齐已验证旧治疗覆盖层。
     -- (参考的项目1 replicatedhealer_core2.lua:453-458 / rh_config.lua:95-98):
     -- outerPad=4、标题预留=22、列间距=4、行间距=1、区域间距=8；
@@ -240,15 +353,13 @@ function P:LayoutPanel(id)
     local sectionH = math.max(60, math.floor((height - outerPadY * 2 - sectionGapY) / 2))
     local cellW = math.max(6, math.floor((width - outerPadX * 2 - (HALF_COLS - 1) * cellGapX) / HALF_COLS))
     local cellH = math.max(6, math.floor((sectionH - titlePadY - (HALF_ROWS - 1) * cellGapY) / HALF_ROWS))
-    S.UI:SetAnchor(panel.window, "UIParent", N(geometry.x), N(geometry.y), self.owner)
-    S.UI:SetExtent(panel.window, width, height, self.owner)
-    if panel.calibrationBg ~= nil then
-        S.UI:SetAnchor(panel.calibrationBg, panel.window, 0, 0, self.owner); S.UI:SetExtent(panel.calibrationBg, width, height, self.owner)
-    end
-    S.UI:SetAnchor(panel.borders[1], panel.window, 0, 0, self.owner); S.UI:SetExtent(panel.borders[1], width, 2, self.owner)
-    S.UI:SetAnchor(panel.borders[2], panel.window, 0, height - 2, self.owner); S.UI:SetExtent(panel.borders[2], width, 2, self.owner)
-    S.UI:SetAnchor(panel.borders[3], panel.window, 0, 0, self.owner); S.UI:SetExtent(panel.borders[3], 2, height, self.owner)
-    S.UI:SetAnchor(panel.borders[4], panel.window, width - 2, 0, self.owner); S.UI:SetExtent(panel.borders[4], 2, height, self.owner)
+    Place(panel.window, "UIParent", panelX, panelY, width, height)
+    Place(panel.calibrationBg, panel.window, 0, 0, width, height)
+    Place(panel.borders[1], panel.window, 0, 0, width, 2)
+    Place(panel.borders[2], panel.window, 0, height - 2, width, 2)
+    Place(panel.borders[3], panel.window, 0, 0, 2, height)
+    Place(panel.borders[4], panel.window, width - 2, 0, 2, height)
+    local rw, rh = math.max(18, rankFont * 2), math.max(12, rankFont + 4)
     -- 原生团队由上下两个 25 槽区域组成，1..25 在上、26..50 在下；每半区为列优先 5x5，不能按 10 列×5 行处理。
     for i = 1, SLOTS_PER_PANEL do
         local half = i > HALF_SLOTS and 1 or 0
@@ -257,19 +368,19 @@ function P:LayoutPanel(id)
         local row = (within - 1) % HALF_ROWS
         local x = outerPadX + col * (cellW + cellGapX)
         local y = outerPadY + half * (sectionH + sectionGapY) + titlePadY + row * (cellH + cellGapY)
-        S.UI:SetAnchor(panel.slots[i], panel.window, x, y, self.owner)
-        S.UI:SetExtent(panel.slots[i], cellW, cellH, self.owner)
-        S.UI:SetAnchor(panel.calibrationLabels[i], panel.window, x, y, self.owner)
-        S.UI:SetExtent(panel.calibrationLabels[i], cellW, cellH, self.owner)
-        local rw, rh = math.max(18, N(settings.rankFontSize, 10) * 2), math.max(12, N(settings.rankFontSize, 10) + 4)
-        local corner = math.floor(N(settings.rankCorner, 2))
-        local rx = (corner == 2 or corner == 4) and (x + cellW - rw - N(settings.rankOffsetX, 1)) or (x + N(settings.rankOffsetX, 1))
-        local ry = (corner == 3 or corner == 4) and (y + cellH - rh - N(settings.rankOffsetY, 1)) or (y + N(settings.rankOffsetY, 1))
-        S.UI:SetAnchor(panel.ranks[i], panel.window, rx, ry, self.owner)
-        S.UI:SetExtent(panel.ranks[i], rw, rh, self.owner)
-        S.UI:SetFontSize(panel.ranks[i], N(settings.rankFontSize, 10), self.owner)
+        Place(panel.slots[i], panel.window, x, y, cellW, cellH)
+        Place(panel.calibrationLabels[i], panel.window, x, y, cellW, cellH)
+        local rx = (corner == 2 or corner == 4) and (x + cellW - rw - rankOffsetX) or (x + rankOffsetX)
+        local ry = (corner == 3 or corner == 4) and (y + cellH - rh - rankOffsetY) or (y + rankOffsetY)
+        Place(panel.ranks[i], panel.window, rx, ry, rw, rh, rankFont)
     end
-    return true
+    panel.layoutRevision, panel.layoutGeneration, panel.layoutParent = revision, S.Generation, UIParent
+    -- accepted=true 也包括原生已对齐；若任一布局写被拒，下一轮重新核对本面板。
+    if accepted then
+        panel.appliedLayout = { x=panelX, y=panelY, width=width, height=height, font=rankFont,
+            corner=corner, offsetX=rankOffsetX, offsetY=rankOffsetY }
+    end
+    return accepted
 end
 
 function P:LayoutAll()
@@ -296,6 +407,9 @@ function P:RefreshProjection()
     if type(Feature.GetRaidOverlayProjection) == "function" then projection, roster = Feature:GetRaidOverlayProjection() end
     self.displayRows = type(projection) == "table" and type(projection.rows) == "table" and projection.rows or {}
     self.candidates = {}
+    self.candidateSlots = {}
+    self.candidatePanels = {}
+    self.slotRows = {}
     self.activePanels = {}
     self.selfSlot = nil
     for _, panel in pairs(self.panels) do panel.maxMemberIndex = 0 end
@@ -310,9 +424,16 @@ function P:RefreshProjection()
         end
     end
     for _, row in ipairs(self.displayRows) do
-        local panel = self:GetOverlaySlot(row)
-        if row.isCandidate == true then self.candidates[#self.candidates + 1] = row end
-        if row.isSelf == true then self.selfSlot = panel ~= nil and { id = panel.id, index = tonumber(row.memberIndex) or 0 } or nil end
+        local panel, index = self:GetOverlaySlot(row)
+        local slot = panel ~= nil and panel.slots[index] or nil
+        if slot ~= nil then self.slotRows[slot] = row end
+        if row.isCandidate == true then
+            local candidateIndex = #self.candidates + 1
+            self.candidates[candidateIndex] = row
+            self.candidateSlots[candidateIndex] = slot
+            self.candidatePanels[candidateIndex] = panel
+        end
+        if row.isSelf == true then self.selfSlot = panel ~= nil and { id = panel.id, index = index } or nil end
     end
     self.rosterCount = type(projection) == "table" and tonumber(projection.rosterCount) or 0
     self.metrics.refreshes = (tonumber(self.metrics.refreshes) or 0) + 1
@@ -330,13 +451,9 @@ function P:RefreshHighlights(nowMs)
     local calibration = settings.calibration == true
     local useRaidRuntime = self.rosterCount > 1
     nowMs = nowMs or (S.NowMs and S.NowMs() or 0)
-    -- 先计算本轮最终占用，再逐格提交。旧“全隐藏→重显示”绕过 Diff，
-    -- 每个未变化成员也产生两次 Show；该索引仅属 Presenter，不共享业务可变状态。
-    local slotRows = {}
-    for _, row in ipairs(self.displayRows) do
-        local panel, index = self:GetOverlaySlot(row)
-        if panel ~= nil and index ~= nil and panel.slots[index] ~= nil then slotRows[panel.slots[index]] = row end
-    end
+    -- 发布时解析的最终占用可供当前高亮、定位和下一次动画使用。
+    local slotRows, owner = self.slotRows, self.owner
+    local revision = LayoutRevision()
     for id, panel in pairs(self.panels) do
         local show = calibration == true or (useRaidRuntime and self.activePanels[id] == true)
         S.UI:SetVisible(panel.window, show, self.owner)
@@ -353,12 +470,13 @@ function P:RefreshHighlights(nowMs)
             S.UI:TrySetUILayer(panel.window, "system")
             if type(panel.window.Raise) == "function" then pcall(function() panel.window:Raise() end) end
         end
-        S.UI:SetVisible(panel.calibrationBg, calibration, self.owner)
-        if panel.calibrationBg ~= nil then S.UI:SetColor(panel.calibrationBg, 0.04, 0.30, 0.58, 0.52, self.owner) end
-        S.UI:SetVisible(panel.title, false, self.owner)
+        local applied = AppliedVisual(panel, revision)
+        ApplyVisible(applied, panel.calibrationBg, calibration, show, owner)
+        ApplyColor(applied, panel.calibrationBg, 0.04, 0.30, 0.58, 0.52, owner)
+        ApplyVisible(applied, panel.title, false, show, owner)
         for _, border in ipairs(panel.borders) do
-            S.UI:SetVisible(border, calibration, self.owner)
-            S.UI:SetColor(border, 0.18, 0.82, 1.00, 0.92, self.owner)
+            ApplyVisible(applied, border, calibration, show, owner)
+            ApplyColor(applied, border, 0.18, 0.82, 1.00, 0.92, owner)
         end
         local calibrationSlots = SLOTS_PER_PANEL
         for i = 1, SLOTS_PER_PANEL do
@@ -369,13 +487,13 @@ function P:RefreshHighlights(nowMs)
                 and settings.showRanks == true and N(row.rank, 99) <= N(settings.rankCount, 10)
             -- rank/slot 都只提交最终可见性；退出校准、成员离队和定位闪光结束
             -- 同样通过这一轮最终状态隐藏，避免保留已离队成员或旧排名。
-            S.UI:SetVisible(panel.ranks[i], rankVisible == true, self.owner)
-            S.UI:SetVisible(panel.calibrationLabels[i], calibrationCell, self.owner)
+            ApplyVisible(applied, panel.ranks[i], rankVisible == true, show, owner)
+            ApplyVisible(applied, panel.calibrationLabels[i], calibrationCell, show, owner)
             local locateCell = (useRaidRuntime or calibration) and nowMs < self.locateUntil and self.selfSlot ~= nil
                 and self.selfSlot.id == id and self.selfSlot.index == i
-            S.UI:SetVisible(slot, calibrationCell or runtimeCell or locateCell, self.owner)
+            ApplyVisible(applied, slot, (calibrationCell or runtimeCell or locateCell) == true, show, owner)
             if calibrationCell then
-                S.UI:SetColor(slot, 0.18, 0.72, 1.00, 0.16, self.owner)
+                ApplyColor(applied, slot, 0.18, 0.72, 1.00, 0.16, owner)
             elseif runtimeCell then
                 local r, g, b, a
                 if settings.testColors == true then
@@ -383,18 +501,18 @@ function P:RefreshHighlights(nowMs)
                     r, g, b = HslColor(hue, 0.65, 0.55)
                     a = 0.55
                 else
-                    local color = type(row.color) == "table" and row.color or { r=1, g=0.2, b=0.2, a=0.9 }
+                    local color = type(row.color) == "table" and row.color or DEFAULT_COLOR
                     r, g, b = N(color.r, 1), N(color.g, 0.2), N(color.b, 0.2)
                     a = row.isCandidate == true and AnimatedAlpha(color, settings.effectMode, nowMs) or N(color.a, 0.42)
                 end
-                S.UI:SetColor(slot, r, g, b, a, self.owner)
+                ApplyColor(applied, slot, r, g, b, a, owner)
             end
             if rankVisible then
-                S.UI:SetText(panel.ranks[i], tostring(row.rank or ""), self.owner)
-                if panel.ranks[i].style ~= nil then S.UI:SetColor(panel.ranks[i].style, 1, 1, 1, N(settings.rankAlpha, 1), self.owner) end
+                ApplyText(applied, panel.ranks[i], tostring(row.rank or ""), owner)
+                ApplyColor(applied, panel.ranks[i].style, 1, 1, 1, N(settings.rankAlpha, 1), owner)
             end
             if locateCell then
-                S.UI:SetColor(slot, 1, 1, 0.2, 0.95, self.owner)
+                ApplyColor(applied, slot, 1, 1, 0.2, 0.95, owner)
             end
         end
     end
@@ -406,14 +524,13 @@ function P:AnimateTick()
     local settings = self.settings or Settings() -- 动画只读已提交配置，设置事件由 Reconcile 失效缓存。
     if math.floor(N(settings.effectMode, 1)) == 1 then return true end
     local nowMs = S.NowMs and S.NowMs() or 0
-    for _, candidate in ipairs(self.candidates) do
-        local panel, localIndex = self:GetOverlaySlot(candidate)
-        if panel ~= nil and localIndex ~= nil then
-            local slot = panel.slots[localIndex]
-            if slot ~= nil then
-                local color = type(candidate.color) == "table" and candidate.color or { r=1, g=0.2, b=0.2, a=0.9 }
-                S.UI:SetColor(slot, N(color.r, 1), N(color.g, 0.2), N(color.b, 0.2), AnimatedAlpha(color, settings.effectMode, nowMs), self.owner)
-            end
+    local revision = LayoutRevision()
+    for index, candidate in ipairs(self.candidates) do
+        local slot = self.candidateSlots[index]
+        if slot ~= nil then
+            local applied = AppliedVisual(self.candidatePanels[index], revision)
+            local color = type(candidate.color) == "table" and candidate.color or DEFAULT_COLOR
+            ApplyColor(applied, slot, N(color.r, 1), N(color.g, 0.2), N(color.b, 0.2), AnimatedAlpha(color, settings.effectMode, nowMs), self.owner)
         end
     end
     return true
@@ -497,12 +614,15 @@ function P:Stop(reason)
             S.UI:EndNativeGeometryLease(panel.window, self.owner)
         end
         panel.moving = false
+        panel.appliedLayout = nil
+        panel.appliedVisual = nil
         panel.geometryUnitScale, panel.dragViewport = nil, nil
         S.UI:SetVisible(panel.window, false, self.owner)
         if type(S.UI.EnsurePickable) == "function" then S.UI:EnsurePickable(panel.window, false, self.owner) end
     end
     if self.running == true then self.metrics.stops = (tonumber(self.metrics.stops) or 0) + 1 end
-    self.running=false; self.calibrationMode=false; self.candidates={}; self.displayRows={}; self.rosterCount=0; self.selfSlot=nil
+    self.running=false; self.calibrationMode=false; self.rosterCount=0; self.selfSlot=nil
+    self.candidates, self.candidateSlots, self.candidatePanels, self.displayRows, self.slotRows = {}, {}, {}, {}, {}
     return true
 end
 

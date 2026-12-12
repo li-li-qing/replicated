@@ -230,15 +230,17 @@ function T:BuildTextPages(text,capacity,reportId)
     return {kind='text_pages',wire='error_pages1',id=id,capacity=capacity,parts=#bounds,bounds=bounds,
         text=wire,totalBytes=#wire,totalCheck=Checksum(wire),rawBytes=#text,rawCheck=Checksum(text)}
 end
-function T:GetTextPage(session,index)
+function T:GetTextPage(session,index,label)
     if type(session)~='table' or session.kind~='text_pages' then return nil,'text_page_session' end
     index=tonumber(index)
     if not index or index~=floor(index) or index<1 or index>session.parts then return nil,'text_page_index' end
     local item=session.bounds[index];local data=session.text:sub(item.offset+1,item.offset+item.length)
-    local text='RS-ERROR-PAGE-1;ID='..session.id..';PAGE='..index..'/'..session.parts
+    label=label or 'RS-ERROR-PAGE'
+    if type(label)~='string' or #label>32 or not label:match('^RS%-[A-Z%-]+$') then return nil,'text_page_label' end
+    local text=label..'-1;ID='..session.id..';PAGE='..index..'/'..session.parts
         ..';TOTAL_BYTES='..session.totalBytes..';TOTAL_CHECK='..session.totalCheck
         ..';RAW_BYTES='..session.rawBytes..';RAW_CHECK='..session.rawCheck..';OFFSET='..item.offset
-        ..';DATA_BYTES='..#data..';DATA_CHECK='..Checksum(data)..';DATA='..data..';RS-ERROR-PAGE-END'
+        ..';DATA_BYTES='..#data..';DATA_CHECK='..Checksum(data)..';DATA='..data..';'..label..'-END'
     if #text>session.capacity then return nil,'text_page_header_limit' end
     return text
 end

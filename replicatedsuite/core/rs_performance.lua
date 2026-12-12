@@ -88,65 +88,49 @@ local function NormalizeLabel(value)
 end
 
 local function AppendUnique(list, value)
+    if #list >= MAX_FRAME_LABELS then return end
     for _, existing in ipairs(list) do if existing == value then return end end
-    if #list < MAX_FRAME_LABELS then list[#list + 1] = value end
+    list[#list + 1] = value
+end
+
+local function BoundedStats(owner, container, countField, key)
+    local stats = container[key]
+    if stats then return stats, key end
+    -- 统计表只追加；计数与该次采集同寿命，预留一个溢出桶。
+    local count = owner[countField] or 0
+    if count >= MAX_LABELS - 1 then
+        key = "other"
+        stats = container[key]
+        if stats then return stats, key end
+    end
+    stats = { calls = 0, timedCalls = 0, totalMs = 0, selfMs = 0, maxMs = 0, jankHits = 0 }
+    container[key] = stats
+    owner[countField] = count + 1
+    return stats, key
 end
 
 function P:_Stats(label, detailed)
-    label = NormalizeLabel(label)
-    local container = detailed and self.capture and self.capture.labels or self.labels
-    if container == nil then return nil, label end
-    -- 首次详细采集表为 nil，不能用 a and b or fallback，否则会误写常驻聚合表。
-    local stats = container[label]
-    if stats ~= nil then return stats, label end
-    local count = 0
-    for _ in pairs(container) do count = count + 1 end
-    -- 预留 other 桶，防止达到 128 后再插入第 129 个标签；新增来源只合并计数。
-    if count >= MAX_LABELS - 1 then label = "other"; stats = container[label]; if stats ~= nil then return stats, label end end
-    stats = { calls = 0, timedCalls = 0, totalMs = 0, selfMs = 0, maxMs = 0, jankHits = 0 }
-    container[label] = stats
-    return stats, label
+    local owner = detailed and self.capture or self
+    return BoundedStats(owner, owner.labels, "labelCount", NormalizeLabel(label))
 end
 
-function P:_MarkFrame(label)
-    local current = self.current
-    if current.seen[label] == true then return end
-    current.seen[label] = true
-    if #current.labels < MAX_FRAME_LABELS then current.labels[#current.labels + 1] = label end
+local function MarkSource(list, seen, key)
+    if #list >= MAX_FRAME_LABELS or seen[key] then return end
+    list[#list + 1] = key
+    seen[key] = true
 end
 
-function P:_MarkModule(moduleId)
-    local current = self.current
-    moduleId = tostring(moduleId or "suite")
-    if current.moduleSeen[moduleId] == true then return end
-    current.moduleSeen[moduleId] = true
-    if #current.modules < MAX_FRAME_LABELS then current.modules[#current.modules + 1] = moduleId end
-end
-
-function P:_MarkOutside(label, moduleId)
-    local outside = self.outside
-    if outside.seen[label] ~= true then
-        outside.seen[label] = true
-        if #outside.labels < MAX_FRAME_LABELS then outside.labels[#outside.labels + 1] = label end
-    end
-    moduleId = tostring(moduleId or "suite")
-    if outside.moduleSeen[moduleId] ~= true then
-        outside.moduleSeen[moduleId] = true
-        if #outside.modules < MAX_FRAME_LABELS then outside.modules[#outside.modules + 1] = moduleId end
+local function ClearSources(list, seen)
+    for i = #list, 1, -1 do
+        if seen then seen[list[i]] = nil end
+        list[i] = nil
     end
 end
 
 function P:_ModuleStats(moduleId)
     local capture = self.capture
     if capture == nil or capture.finished == true then return nil end
-    moduleId = tostring(moduleId or "suite")
-    local stats = capture.modules[moduleId]
-    if stats == nil then
-        local count = 0; for _ in pairs(capture.modules) do count = count + 1 end
-        if count >= MAX_LABELS - 1 then moduleId = "other"; stats = capture.modules[moduleId] end
-        if stats == nil then stats = { calls = 0, timedCalls = 0, totalMs = 0, selfMs = 0, maxMs = 0, jankHits = 0 }; capture.modules[moduleId] = stats end
-    end
-    return stats, moduleId
+    return BoundedStats(capture, capture.modules, "moduleCount", tostring(moduleId or "suite"))
 end
 
 -- 一分钟桶复用累计已归一的有界 key，避免每次计时再建立临时数组/元组增加 GC 负担。
@@ -172,10 +156,8 @@ function P:_CopyCompletedFrame()
     -- EndFrame 后的原生宿主耗时归当前结束区间，须在评估本次 delta 前合入，避免归因错后一帧。
     for _, label in ipairs(outside.labels) do AppendUnique(previous.labels, label) end
     for _, moduleId in ipairs(outside.modules) do AppendUnique(previous.modules, moduleId) end
-    for key in pairs(outside.seen) do outside.seen[key] = nil end
-    for key in pairs(outside.moduleSeen) do outside.moduleSeen[key] = nil end
-    for index = #outside.labels, 1, -1 do outside.labels[index] = nil end
-    for index = #outside.modules, 1, -1 do outside.modules[index] = nil end
+    ClearSources(outside.labels, outside.seen)
+    ClearSources(outside.modules, outside.moduleSeen)
     outside.executed, outside.measuredMs = 0, 0
 end
 
@@ -183,10 +165,8 @@ function P:BeginFrame(dtMs, pending)
     -- 原生 OnUpdate delta 描述回调前刚结束的区间。保留完成的上一帧标签，不能把长区间归给尚未运行的回调。
     self:_CopyCompletedFrame()
     local current = self.current
-    for key in pairs(current.seen) do current.seen[key] = nil end
-    for key in pairs(current.moduleSeen) do current.moduleSeen[key] = nil end
-    for index = #current.labels, 1, -1 do current.labels[index] = nil end
-    for index = #current.modules, 1, -1 do current.modules[index] = nil end
+    ClearSources(current.labels, current.seen)
+    ClearSources(current.modules, current.moduleSeen)
     current.executed = 0
     current.pending = math.max(0, tonumber(pending) or 0)
     current.measuredMs = 0
@@ -210,17 +190,12 @@ function P:BeginFrame(dtMs, pending)
 end
 
 function P:Begin(label, moduleId)
-    label = NormalizeLabel(label)
     local stats, normalized = self:_Stats(label, false)
     if stats ~= nil then stats.calls = stats.calls + 1 end
-    if self.frameActive == true then
-        self:_MarkFrame(normalized)
-        self:_MarkModule(moduleId)
-        self.current.executed = self.current.executed + 1
-    else
-        self:_MarkOutside(normalized, moduleId)
-        self.outside.executed = (self.outside.executed or 0) + 1
-    end
+    local record = self.frameActive and self.current or self.outside
+    MarkSource(record.labels, record.seen, normalized)
+    MarkSource(record.modules, record.moduleSeen, tostring(moduleId or "suite"))
+    record.executed = record.executed + 1
     local capture = self.capture
     if capture == nil or capture.finished == true then return nil end
     local detail, detailLabel = self:_Stats(normalized, true)
@@ -364,9 +339,8 @@ function P:ResetRecordingFrames()
     -- 不清全加载的帧卡顿历史/任务事实，只清用于回调归因的 current/previous/outside 临时数据。
     self.activeToken=nil
     for _,record in ipairs({self.current,self.previous,self.outside}) do
-        for _,list in ipairs({record.labels,record.modules})do for i=#list,1,-1 do list[i]=nil end end
-        if record.seen then for key in pairs(record.seen)do record.seen[key]=nil end end
-        if record.moduleSeen then for key in pairs(record.moduleSeen)do record.moduleSeen[key]=nil end end
+        ClearSources(record.labels,record.seen)
+        ClearSources(record.modules,record.moduleSeen)
         record.measuredMs,record.executed,record.completed,record.valid=0,0,false,false
     end
 end
@@ -422,12 +396,21 @@ end
 local function NewWindow(now)
     return {startedAt=now,frames=0,totalFrameMs=0,maxFrameMs=0,jankCount=0,unattributedStalls=0,scriptSelfMs=0,labels={},modules={}}
 end
+-- 仅在手动持续诊断的时间边界读取解释器总堆大小。客户端未开放 count 时保留缺测。
+local function ReadLuaHeapKiB()
+    local reader = rawget(_G, "collectgarbage")
+    if type(reader) ~= "function" then return nil end
+    local ok, value = pcall(reader, "count")
+    local kib = ok and Finite(value)
+    if kib and kib >= 0 then return kib end
+end
 function P:StartContinuous()
     if self.capture and not self.capture.finished then return false,"诊断已在记录，先停止后再开始新记录" end
     local now=S.NowMs and S.NowMs() or 0
     -- 只有显式按钮开始；重载得到新的 Monitor 对象且默认关闭。内存记录不进入业务 Store。
     self.capture={continuous=true,startedAt=now,labels={},modules={},finished=false,frames=0,totalFrameMs=0,
-        maxFrameMs=0,jankCount=0,unattributedStalls=0,scriptSelfMs=0,history={},windowsEvicted=0,recentJanks={},window=NewWindow(now)}
+        maxFrameMs=0,jankCount=0,unattributedStalls=0,scriptSelfMs=0,history={},windowsEvicted=0,recentJanks={},window=NewWindow(now),
+        startLuaHeapKiB=ReadLuaHeapKiB()}
     self:ResetRecordingFrames()
     return true,self.timer and "持续诊断已开始；关闭页面后继续记录" or "持续诊断已开始；计时不可用，仅记录次数和帧卡顿"
 end
@@ -438,6 +421,7 @@ function P:_FinishWindow(now,flush)
     if not flush and now-window.startedAt<WINDOW_MS then return end
     if window.frames>0 or next(window.labels) then
         capture.history[#capture.history+1]={startedAt=window.startedAt,endedAt=now,frames=window.frames,
+            luaHeapKiB=ReadLuaHeapKiB(),
             averageFrameMs=window.frames>0 and window.totalFrameMs/window.frames or nil,maxFrameMs=window.maxFrameMs,
             jankCount=window.jankCount,unattributedStalls=window.unattributedStalls,scriptSelfMs=window.scriptSelfMs,
             top=RankedStats(window.labels,"label",6),topModules=RankedStats(window.modules,"moduleId",6)}
@@ -455,6 +439,7 @@ function P:GetMonitoringSnapshot()
     if not c or not c.continuous then return nil end
     local now=c.finished and c.endsAt or (S.NowMs and S.NowMs() or 0)
     return {patch="continuous-performance-1",active=not c.finished,elapsedMs=math.max(0,now-c.startedAt),frames=c.frames,
+        startLuaHeapKiB=c.startLuaHeapKiB,
         averageFrameMs=c.frames>0 and c.totalFrameMs/c.frames or nil,maxFrameMs=c.maxFrameMs,jankCount=c.jankCount,
         unattributedStalls=c.unattributedStalls,scriptSelfMs=c.scriptSelfMs,windowMs=WINDOW_MS,historyLimit=WINDOW_LIMIT,
         windowsEvicted=c.windowsEvicted,history=Detached(c.history),worstJank=Detached(c.worstJank),recentJanks=Detached(c.recentJanks),

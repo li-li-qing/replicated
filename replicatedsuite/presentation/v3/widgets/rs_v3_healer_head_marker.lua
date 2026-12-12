@@ -7,6 +7,7 @@ local S = ReplicatedSuite
 local Feature = S.Features and S.Features.Healer or nil
 if type(Feature) ~= "table" or type(S.UI) ~= "table" or type(S.Scheduler) ~= "table" then return end
 local FEATURE_ID = "combat_healer"
+local DEFAULT_COLOR = {r=1,g=0.2,b=0.2,a=0.9}
 
 S.UIV3 = S.UIV3 or {}
 S.UIV3.HealerHeadMarker = S.UIV3.HealerHeadMarker or {}
@@ -21,6 +22,7 @@ P.consumerHeld = P.consumerHeld == true
 P.taskActive = P.taskActive == true
 P.pool = P.pool or {}
 P.candidates = P.candidates or {}
+P.retiredHides = P.retiredHides or {}
 P.settings = P.settings or nil
 P.lastActive = tonumber(P.lastActive) or 0
 P.metrics = P.metrics or { starts=0, stops=0, refreshes=0, ticks=0, projections=0, projectionFailures=0, allocated=0 }
@@ -61,6 +63,11 @@ local function MakeMarker(rank)
     if rankLabel == nil or infoLabel == nil or infoBg == nil or parts[1] == nil or parts[2] == nil or parts[3] == nil or parts[4] == nil then
         S.UI:SetVisible(root, false, P.owner)
         return nil, "head_marker_child_create_failed"
+    end
+    -- CreateLabel 的初值不区分 Native false；首个视觉帧用确认接口提交自己的文字。
+    if type(S.UI.InvalidateNativeState) == "function" then
+        S.UI:InvalidateNativeState(rankLabel, "text")
+        S.UI:InvalidateNativeState(infoLabel, "text")
     end
     S.UI:SetVisible(root, false, P.owner)
     return { window=root, parts=parts, infoBg=infoBg, rankLabel=rankLabel, infoLabel=infoLabel, layout={} }
@@ -158,16 +165,93 @@ function P:RefreshProjection()
     return true
 end
 
+local function InvalidateMarker(marker, resetWindow)
+    marker.applied, marker.layout = nil, {}
+    local ui = S.UI
+    if type(ui.InvalidateNativeState) == "function" then
+        if resetWindow then ui:InvalidateNativeState(marker.window) end
+        ui:InvalidateNativeState(marker.rankLabel)
+        ui:InvalidateNativeState(marker.infoLabel)
+        ui:InvalidateNativeState(marker.infoBg)
+        for _, part in ipairs(marker.parts) do ui:InvalidateNativeState(part) end
+    end
+end
+
+local function SyncUiEnvironment(presenter)
+    local layout = S.Layout
+    local revision = layout and N(layout.metricsRevision) or 0
+    if layout and type(layout.GetUiEnvironmentRevision) == "function" then
+        local value = layout:GetUiEnvironmentRevision()
+        revision = N(value)
+    end
+    if presenter.environmentRevision ~= nil and
+        (presenter.environmentRevision ~= revision or presenter.environmentGeneration ~= S.Generation) then
+        for _, marker in ipairs(presenter.pool) do InvalidateMarker(marker, true) end
+    end
+    presenter.environmentRevision, presenter.environmentGeneration = revision, S.Generation
+end
+
+local function ApplyColor(applied, part, r, g, b, alpha)
+    local previous = applied[part]
+    if previous and previous.r == r and previous.g == g and previous.b == b and previous.alpha == alpha then return end
+    if S.UI:EnsureColor(part, r, g, b, alpha, P.owner) == true then
+        if not previous then previous = {}; applied[part] = previous end
+        previous.r, previous.g, previous.b, previous.alpha = r, g, b, alpha
+    else
+        applied[part] = nil
+    end
+end
+
+local function ApplyContent(marker, candidate, rank, effectMode, nowMs)
+    local applied = marker.applied
+    if not applied then applied = {}; marker.applied = applied end
+    local color = type(candidate.color) == "table" and candidate.color or DEFAULT_COLOR
+    local alpha = AnimatedAlpha(color, effectMode, nowMs)
+    local r, g, b = N(color.r, 1), N(color.g, 0.2), N(color.b, 0.2)
+    for _, part in ipairs(marker.parts) do ApplyColor(applied, part, r, g, b, alpha) end
+    ApplyColor(applied, marker.infoBg, 0.02, 0.025, 0.035, 0.72)
+    local rankText = candidate.markerRankText or tostring(candidate.rank or rank)
+    local infoText = candidate.markerText or ""
+    if applied.rankText ~= rankText then
+        applied.rankText = S.UI:EnsureText(marker.rankLabel, rankText, P.owner) == true and rankText or nil
+    end
+    if applied.infoText ~= infoText then
+        applied.infoText = S.UI:EnsureText(marker.infoLabel, infoText, P.owner) == true and infoText or nil
+    end
+end
+
+local function HideMarker(marker)
+    S.UI:SetVisible(marker.window, false, P.owner)
+    marker.applied = nil
+end
+
+local function HideRetiredMarker(marker)
+    marker.applied = nil
+    local ui = S.UI
+    local accepted, changed = ui:EnsureVisible(marker.window, false, P.owner)
+    if accepted ~= true then return false end
+    -- Show(false) 可能返回最终布尔值；若仍可读到可见，下一帧继续尝试。
+    if changed and type(ui.NativeVisibleReadback) == "function" then
+        local visible, known = ui:NativeVisibleReadback(marker.window)
+        if known and visible then return false end
+    end
+    return true
+end
+
 function P:VisualTick()
     if self.running ~= true then return false end
     self.metrics.ticks = (tonumber(self.metrics.ticks) or 0) + 1
     local settings = self.settings
     if type(settings) ~= "table" then return false end
+    SyncUiEnvironment(self)
     local count = math.min(math.floor(N(settings.count, 5)), #self.candidates, #self.pool)
-    local maxTouched = math.max(count, tonumber(self.lastActive) or 0)
-    for rank = count + 1, maxTouched do
+    local retiredHides = self.retiredHides
+    for rank in pairs(retiredHides) do
+        if rank <= count or HideRetiredMarker(self.pool[rank]) then retiredHides[rank] = nil end
+    end
+    for rank = count + 1, self.lastActive do
         local marker = self.pool[rank]
-        if marker ~= nil then S.UI:SetVisible(marker.window, false, self.owner) end
+        if marker ~= nil and not HideRetiredMarker(marker) then retiredHides[rank] = true end
     end
     local nowMs = S.NowMs and S.NowMs() or 0
     for rank = 1, count do
@@ -177,17 +261,12 @@ function P:VisualTick()
         self.metrics.projections = (tonumber(self.metrics.projections) or 0) + 1
         if screenX ~= nil and screenY ~= nil and N(screenZ) > 0 then
             local width, height = self:LayoutMarker(marker, candidate, settings)
-            local color = type(candidate.color) == "table" and candidate.color or {r=1,g=0.2,b=0.2,a=0.9}
-            local alpha = AnimatedAlpha(color, settings.effectMode, nowMs)
-            for _, part in ipairs(marker.parts) do S.UI:SetColor(part, N(color.r,1), N(color.g,0.2), N(color.b,0.2), alpha, self.owner) end
-            S.UI:SetColor(marker.infoBg, 0.02, 0.025, 0.035, 0.72, self.owner)
-            S.UI:SetText(marker.rankLabel, candidate.markerRankText or tostring(candidate.rank or rank), self.owner)
-            S.UI:SetText(marker.infoLabel, candidate.markerText or "", self.owner)
+            ApplyContent(marker, candidate, rank, settings.effectMode, nowMs)
             S.UI:SetAnchor(marker.window, "UIParent", math.floor(N(screenX)-width/2), math.floor(N(screenY)-height-38), self.owner)
             S.UI:SetVisible(marker.window, true, self.owner)
         else
             self.metrics.projectionFailures = (tonumber(self.metrics.projectionFailures) or 0) + 1
-            if marker ~= nil then S.UI:SetVisible(marker.window, false, self.owner) end
+            if marker ~= nil then HideMarker(marker) end
         end
     end
     self.lastActive = count
@@ -195,7 +274,8 @@ function P:VisualTick()
 end
 
 function P:HideAll()
-    for _, marker in ipairs(self.pool) do S.UI:SetVisible(marker.window, false, self.owner) end
+    for _, marker in ipairs(self.pool) do HideMarker(marker) end
+    for rank in pairs(self.retiredHides) do self.retiredHides[rank] = nil end
     self.lastActive = 0
 end
 
@@ -237,6 +317,7 @@ function P:Stop(reason)
     if self.taskActive == true then S.Scheduler:RemoveTask(self.taskName); self.taskActive = false end
     if S.Events ~= nil and type(S.Events.UnsubscribeInternalOwner) == "function" then S.Events:UnsubscribeInternalOwner(self.activeOwner) end
     self:HideAll()
+    for _, marker in ipairs(self.pool) do InvalidateMarker(marker) end
     self.running = false
     self.candidates = {}
     self.metrics.stops = (tonumber(self.metrics.stops) or 0) + 1

@@ -86,7 +86,7 @@ local function CreateWidget()
     -- 小窗复用同一四通道命令，不创建第二套追踪状态。
     -- 行激活仅选择；通道按钮才跨 Persistence boundary。关闭小窗不会影响正式 HUD Consumer。
     local scopeActions=RSUI:HorizontalBox({id="v3_buff_widget_scope_actions",parent=content,gap=4,slot={size="fixed",height=27,hAlign="fill"}})
-    -- 追踪状态与主页面共用投影；按钮只显示下一次“设为/取消”动作，经 SetTrackedChannel 提交。
+    -- 同一 ID 的追踪范围与类别解析和主页面共用。
     local defs={
         {id="v3_buff_widget_player_buff",scope="player",category="buff",setLabel="设为自身 Buff",unsetLabel="取消自身 Buff",status="自身·Buff"},
         {id="v3_buff_widget_player_debuff",scope="player",category="debuff",setLabel="设为自身 Debuff",unsetLabel="取消自身 Debuff",status="自身·Debuff"},
@@ -97,19 +97,23 @@ local function CreateWidget()
     function instance:RefreshSelectedControls()
         local row=self.selectedRow;local valid=ValidSelected();local labels={}
         for _,def in ipairs(defs) do
-            local b=self.channelButtons[def.id];local active=valid and Feature:IsTrackedChannel(row.id,def.scope,def.category)==true
-            if b then b:SetEnabled(valid);b:SetText(active and def.unsetLabel or def.setLabel) end
-            if active then labels[#labels+1]=def.status end
+            local state=valid and Feature:GetTrackedPlacementState(row.id,def.scope,def.category,row.retainedCategory) or "unavailable"
+            local b=self.channelButtons[def.id]
+            if b then b:SetEnabled(state~="unavailable");b:SetText(state=="tracked" and def.unsetLabel or def.setLabel) end
+            if state=="tracked" then labels[#labels+1]=def.status
+            elseif state=="pending" and def.category=="buff" then
+                labels[#labels+1]=def.scope=="player" and "自身·待分类" or "目标·待分类"
+            end
         end
-        if valid and Feature:IsTrackedChannel(row.id,"player","auto") then labels[#labels+1]="自身·自动" end
-        if valid and Feature:IsTrackedChannel(row.id,"target","auto") then labels[#labels+1]="目标·自动" end
         self.selectedTrackingText=valid and (#labels>0 and table.concat(labels," / ") or "未追踪") or nil
         return true
     end
     local function Toggle(scope,category)
         if not ValidSelected() then instance:RefreshSelectedControls();return false,"请先点击一个 Buff / Debuff 状态行" end
-        local row=instance.selectedRow;local enabled=not Feature:IsTrackedChannel(row.id,scope,category)
-        local ok,err=Feature.Commands:SetTrackedChannel(row.id,scope,category,enabled)
+        local row=instance.selectedRow
+        local state=Feature:GetTrackedPlacementState(row.id,scope,category,row.retainedCategory)
+        if state=="unavailable" then return false,"此类别不可选" end
+        local ok,err=Feature.Commands:SetTrackedPlacement(row.id,scope,category,state~="tracked",row.retainedCategory)
         if ok then instance:Refresh() else instance.surface:SetStatus("追踪失败："..tostring(err),"warn") end
         instance:RefreshSelectedControls();return ok,err
     end

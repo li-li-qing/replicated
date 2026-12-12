@@ -14,6 +14,9 @@ local function Boot(count)
     local S=h.S
     UIParent=h.Native(nil,"healer_roster_ui_parent",0,0,1280,768)
     S.UI.TrySetUILayer=function() return true end
+    -- 宿主模拟 accepted=true, changed=false 的已确认格式。
+    S.UI.SetFontSize=function(_,widget,size) widget.fontSize=size; return true end
+    S.UI.EnsureFontSize=function(_,widget,size) widget.fontSize=size; return true,false end
     dofile("core/rs_demand.lua")
     for _, path in ipairs({
         "features/combat/healer/rs_healer_store.lua",
@@ -141,14 +144,227 @@ Test("nested reads cannot share or poison another caller's temporary snapshot", 
     assert(R.members[1].memberIndex==1 and D.recommendations[1].color.r==1)
 end)
 
-Test("every publication still performs layout and can retry a rejected anchor", function()
-    local h,S,F,P=Boot(100); local layouts,anchors=0,0
-    local layout=P.LayoutAll; P.LayoutAll=function(self,...) layouts=layouts+1; return layout(self,...) end
-    local anchor=S.UI.SetAnchor; local reject=true
-    S.UI.SetAnchor=function(self,...) anchors=anchors+1; if reject then return false end; return anchor(self,...) end
-    assert(P:RefreshProjection()); local before=anchors; reject=false
-    assert(P:RefreshProjection()); assert(layouts==2 and anchors>before)
-    assert(P.panels.A.window.x==0 and P.panels.B.window.x==360)
+local function CountLayoutCalls(ui)
+    local calls={anchor=0,extent=0,font=0}
+    for method,key in pairs({SetAnchor="anchor",EnsureAnchor="anchor",SetExtent="extent",EnsureExtent="extent",
+        SetFontSize="font",EnsureFontSize="font"}) do
+        local original, counter=ui[method],key
+        ui[method]=function(...)
+            calls[counter]=calls[counter]+1
+            return original(...)
+        end
+    end
+    return calls
+end
+
+Test("unchanged dual-panel layout skips geometry while each publication updates highlights and ranks", function()
+    local h,S,F,P,R,D=Boot(100)
+    local calls=CountLayoutCalls(S.UI)
+    assert(P:RefreshProjection())
+    assert(calls.anchor==312 and calls.extent==312 and calls.font==100)
+    local panel=P.panels.A
+    assert(panel.slots[1].x==4 and panel.slots[1].y==22 and panel.slots[26].y==226)
+    local r=panel.ranks[1]
+    assert(r.text=="1" and r.x==46 and r.y==23 and r.fontSize==10)
+    S.UI.SetColor=function(_,widget,red) widget.red=red; return true end
+    D.recommendations[1].rank=2
+    D.recommendations[1].color.r=0.25
+    assert(P:RefreshProjection())
+    assert(r.text=="2" and panel.slots[1].red==0.25)
+    assert(calls.anchor==312 and calls.extent==312 and calls.font==100,
+        "unchanged layout called wrappers: "..calls.anchor.."/"..calls.extent.."/"..calls.font)
+end)
+
+Test("a rejected rank anchor retries on the next publication and then settles", function()
+    local h,S,F,P=Boot(100)
+    local rank=P.panels.A.ranks[1]
+    assert(P:RefreshProjection() and rank.x==46)
+    P.settings.rankOffsetX=7
+    local attempts,reject=0,true
+    for _,method in ipairs({"SetAnchor","EnsureAnchor"}) do
+        local original=S.UI[method]
+        S.UI[method]=function(self,widget,...)
+            if widget==rank then attempts=attempts+1; if reject then return false end end
+            return original(self,widget,...)
+        end
+    end
+    assert(P:RefreshProjection() and rank.x==46 and attempts==1)
+    reject=false
+    assert(P:RefreshProjection() and rank.x==40 and attempts==2)
+    assert(P:RefreshProjection() and attempts==2)
+end)
+
+Test("single-panel layout observes settings and restores geometry after a UI environment reset", function()
+    local h,S,F,P=Boot(100)
+    F.State.presentation.raid.mode="single"
+    P.bindings=F:GetEffectivePanelBindings()
+    local environment,invalidations=1,0
+    S.Layout={GetUiEnvironmentRevision=function() return environment end}
+    S.UI.InvalidateNativeState=function() invalidations=invalidations+1 end
+    assert(P:RefreshProjection() and not P.panels.B.window.shown)
+    local rank=P.panels.A.ranks[1]
+    P.settings.rankCorner,P.settings.rankFontSize=4,13
+    assert(P:RefreshProjection())
+    assert(rank.x==40 and rank.y==38 and rank.width==26 and rank.height==17 and rank.fontSize==13)
+    rank.x,rank.fontSize=0,nil
+    environment=2
+    assert(P:RefreshProjection() and rank.x==40 and rank.fontSize==13)
+    assert(invalidations>0)
+end)
+
+Test("calibration drag keeps the native lease until stop and can restore unchanged saved geometry", function()
+    local h,S,F,P=Boot(100)
+    F.State.presentation.raid.calibration=true
+    P.settings=F:GetPresentationProjection("raid")
+    local panel=P.panels.A
+    local root=panel.window
+    local leased=false
+    S.UI.BeginNativeGeometryLease=function(_,widget)
+        assert(widget==root and not leased); leased=true; return true
+    end
+    S.UI.EndNativeGeometryLease=function(_,widget)
+        assert(widget==root and leased); leased=false; return true
+    end
+    S.Layout={GetWindowLogicalRect=function(_,widget)
+        return widget.x,widget.y,widget.width,widget.height,{effectiveScale=1}
+    end}
+    F.Commands.SetRaidPanelRect=function(_,id,rect)
+        assert(id=="A" and rect.x==300 and not leased)
+        return false,"test save rejected"
+    end
+    assert(P:RefreshProjection() and root.x==0)
+    local calls=CountLayoutCalls(S.UI)
+    assert(root.events.OnDragStart() and leased)
+    root.x=300
+    assert(P:RefreshProjection() and root.x==300 and leased and calls.anchor==0)
+    assert(root.events.OnDragStop() and root.x==0 and not leased)
+    local anchors=calls.anchor
+    assert(anchors>0 and P:RefreshProjection() and calls.anchor==anchors)
+end)
+
+local function UseStrictContent(S, P)
+    local ui = S.UI
+    S.UI = {}
+    dofile("ui/rs_ui_framework.lua")
+    local strict = S.UI
+    S.UI = ui
+    for _, name in ipairs({"SetVisible", "EnsureVisible", "NativeVisibleReadback", "ReleaseFocusWithin", "DisarmInputWithin",
+        "SetColor", "EnsureColor", "SetText", "EnsureText", "AdoptInputDraftText", "InvalidateNativeState"}) do
+        ui[name] = strict[name]
+    end
+    local function Visible(widget)
+        return widget.shown == true and (widget.parent == nil or widget.parent == UIParent or widget.parent.shown == true)
+    end
+    local function Color(widget, r, g, b, a)
+        widget.red, widget.green, widget.blue, widget.alpha = r, g, b, a
+    end
+    for _, panel in pairs(P.panels) do
+        panel.window.IsVisible = Visible
+        panel.calibrationBg.IsVisible, panel.calibrationBg.SetColor = Visible, Color
+        panel.title.IsVisible = Visible
+        for _, border in ipairs(panel.borders) do border.IsVisible, border.SetColor = Visible, Color end
+        for i, slot in ipairs(panel.slots) do
+            slot.IsVisible, slot.SetColor = Visible, Color
+            panel.ranks[i].IsVisible, panel.calibrationLabels[i].IsVisible = Visible, Visible
+            panel.ranks[i].style = {SetColor=Color}
+        end
+    end
+end
+
+Test("warm 100-member refresh and animation skip unchanged child wrappers and repeated slot mapping", function()
+    local h,S,F,P=Boot(100)
+    UseStrictContent(S,P)
+    P.settings.effectMode=3
+    h.ms=1200
+    assert(P:RefreshProjection())
+    local counts={visible=0,color=0,text=0,maps=0,raises=0}
+    for method, key in pairs({SetVisible="visible",EnsureVisible="visible",SetColor="color",EnsureColor="color",SetText="text",EnsureText="text"}) do
+        local original, kind=S.UI[method],key
+        S.UI[method]=function(...)
+            counts[kind]=counts[kind]+1
+            return original(...)
+        end
+    end
+    local map=P.GetOverlaySlot
+    function P:GetOverlaySlot(row) counts.maps=counts.maps+1;return map(self,row) end
+    for _, panel in pairs(P.panels) do panel.window.Raise=function()counts.raises=counts.raises+1 end end
+    assert(P:RefreshProjection())
+    print(string.format("HEALER_RAID_WARM members=100 visibility=%d color=%d text=%d slot_maps=%d", counts.visible,counts.color,counts.text,counts.maps))
+    assert(counts.visible==2 and counts.color==0 and counts.text==0 and counts.maps==200 and counts.raises==2)
+    counts.maps,counts.color=0,0
+    assert(P:AnimateTick() and counts.maps==0 and counts.color==0)
+    h.ms=1500
+    assert(P:AnimateTick() and counts.maps==0 and counts.color==10)
+    assert(math.abs(P.panels.A.slots[1].alpha-0.7*0.48)<0.00001 and P.panels.A.ranks[1].text=="1")
+    P.locateUntil=2000
+    assert(P:RefreshHighlights(1500) and P.panels.A.slots[1].alpha==0.95 and counts.maps==0)
+    assert(P:RefreshHighlights(2000) and P.panels.A.slots[1].red==1 and counts.maps==0)
+end)
+
+Test("rejected child text color and false-returning hide retry and settle", function()
+    local h,S,F,P,R,D=Boot(100)
+    UseStrictContent(S,P)
+    assert(P:RefreshProjection())
+    local slot,rank=P.panels.A.slots[1],P.panels.A.ranks[1]
+    local setColor,setText,show=slot.SetColor,rank.SetText,rank.Show
+    local reject,colors,texts,hides=true,0,0,0
+    function slot:SetColor(...)
+        colors=colors+1
+        if reject then return false end
+        return setColor(self,...)
+    end
+    function rank:SetText(...)
+        texts=texts+1
+        if reject then return false end
+        return setText(self,...)
+    end
+    function rank:Show(visible)
+        if visible==false then
+            hides=hides+1
+            if reject then return false end
+        end
+        show(self,visible)
+        return visible
+    end
+    D.recommendations[1].rank,D.recommendations[1].color.r=2,0.25
+    assert(P:RefreshProjection() and colors==1 and texts==1 and rank.text=="1" and slot.red==1)
+    reject=false
+    assert(P:RefreshProjection() and colors==2 and texts==2 and rank.text=="2" and slot.red==0.25)
+    assert(P:RefreshProjection() and colors==2 and texts==2)
+    P.settings.showRanks=false;reject=true
+    assert(P:RefreshProjection() and hides==1 and rank.shown==true)
+    reject=false
+    P.activePanels.A=false
+    assert(P:RefreshHighlights() and hides==2 and rank.shown==false)
+    assert(P:RefreshHighlights() and hides==2)
+    P.settings.showRanks=true
+    assert(P:RefreshProjection() and rank.shown==true)
+    P.settings.showRanks=false;P.activePanels.A=false;reject=true
+    assert(P:RefreshHighlights() and hides==3 and rank.shown==true)
+    assert(P:RefreshHighlights() and hides==3)
+    P.activePanels.A=true;reject=false
+    assert(P:RefreshHighlights() and hides==4 and rank.shown==false)
+end)
+
+Test("animation and publication restore child content after a UI generation change", function()
+    local h,S,F,P=Boot(100)
+    UseStrictContent(S,P)
+    P.settings.effectMode=3
+    P.settings.rankAlpha=0.75
+    h.ms=1200
+    local revision=1
+    S.Layout={GetUiEnvironmentRevision=function() return revision end}
+    assert(P:RefreshProjection())
+    local panel=P.panels.A
+    local slot,rank=panel.slots[1],panel.ranks[1]
+    assert(slot.alpha==0.7 and rank.style.alpha==0.75 and rank.text=="1")
+    slot.alpha,rank.style.alpha,rank.text=-1,-1,""
+    revision=2
+    assert(P:AnimateTick() and slot.alpha==0.7)
+    assert(P:RefreshProjection() and rank.style.alpha==0.75 and rank.text=="1")
+    slot.alpha,rank.style.alpha,rank.text=-1,-1,""
+    S.Generation=S.Generation+1
+    assert(P:RefreshHighlights() and slot.alpha==0.7 and rank.style.alpha==0.75 and rank.text=="1")
 end)
 
 print(string.format("HEALER ROSTER RESULT %d passed / %d failed",passed,failed))

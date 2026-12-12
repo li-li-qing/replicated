@@ -106,6 +106,66 @@ Test('warm ranking ignores damage updates and reuses different limits', function
     assert(#a.rows==1 and #b.rows==2 and Names(b.rows)=='Alpha,Beta','limit selection changed')
     assert(h.rankBuilds==builds,'different limit rebuilt the same sorted candidates')
 end)
+
+Test('overview ranking candidates keep every score without sorting damage buckets', function()
+    local h=Boot(); Seed(h)
+    for index=1,200 do
+        local actor='Fighter'..index
+        h:Fact({category='damage',sourceName=actor,targetName='Friend',sourceKind='PLAYER',targetKind='PLAYER',amount=index})
+        h:Fact({category='damage',sourceName=actor,targetName='Npc',sourceKind='PLAYER',targetKind='NPC',amount=index})
+    end
+    h:Fact({category='heal',sourceName='Medic',targetName='Friend',sourceKind='PLAYER',targetKind='PLAYER',amount=20})
+    h:Fact({category='damage',sourceName='Unknown',targetName='Unseen',amount=7})
+    h:Rank({valueKey='kills',includeZero=true,limit=512}) -- 战绩版本固定，只计伤害候选排序。
+    local originalSort,sorts=table.sort,0
+    table.sort=function(...) sorts=sorts+1;return originalSort(...) end
+    local ok,fast=pcall(h.D.GetCombatOverview,h.D,true)
+    table.sort=originalSort
+    assert(ok,fast)
+    assert(sorts==0,'overview ranking candidates sorted damage buckets: '..sorts)
+    local ordered=h.D:GetCombatOverview()
+    local function ByKey(result)
+        local map={}
+        for _,row in ipairs(result.rows) do assert(map[row.key]==nil);map[row.key]=row end
+        return map
+    end
+    local function Same(a,b)
+        assert(type(a)==type(b))
+        if type(a)~='table' then assert(a==b);return end
+        for key,value in pairs(a) do Same(value,b[key]) end
+        for key in pairs(b) do assert(a[key]~=nil) end
+    end
+    assert(#fast.rows==#ordered.rows and #fast.rows>=200)
+    Same(ByKey(fast),ByKey(ordered))
+end)
+
+Test('live projections read scalar combat health and leave full diagnostics available', function()
+    local h=Boot(); h:Damage()
+    local bus=ReplicatedSuite.Services.CombatEventBusV3
+    local relation=ReplicatedSuite.Services.CombatRelationV3
+    local calls={bus=0,relation=0,roster=0,coverage=0}
+    function bus:GetHealth() calls.bus=calls.bus+1;return {coverageState='FULL',globalRows=9} end
+    function bus:GetCoverageState() calls.coverage=calls.coverage+1;return 'FULL' end
+    function relation:GetHealth() calls.relation=calls.relation+1;return {units=200} end
+    ReplicatedSuite.Services.TeamRosterV3={GetHealth=function()calls.roster=calls.roster+1;return {members=24} end}
+
+    local durable=h.D:GetProjection({mode='PVP',summaryOnly=true})
+    assert(durable.health.relationUnits==200 and durable.health.teamMembers==24 and durable.health.busGlobalRows==9)
+    calls.bus,calls.roster,calls.relation,calls.coverage=0,0,0,0
+    local keys={'classificationPVE','classificationPVP','classificationHeal','classificationUnknown','events','pendingRows','pendingEvicted'}
+    for _=1,20 do
+        local live=h.D:GetProjection({mode='PVP',summaryOnly=true,liveHealth=true})
+        assert(live.enabled==durable.enabled and live.coverageState==durable.coverageState and live.busScope==durable.busScope)
+        for _,key in ipairs(keys) do assert(live.health[key]==durable.health[key],key) end
+    end
+    assert(calls.bus==0 and calls.roster==0 and calls.relation==0,
+        string.format('live surface collected diagnostics: bus=%d relation=%d roster=%d',calls.bus,calls.relation,calls.roster))
+    assert(calls.coverage==20)
+    assert(h.F.Commands:SetCollectionScope('self'))
+    calls.coverage=0
+    local selfOnly=h.D:GetProjection({mode='PVP',summaryOnly=true,liveHealth=true})
+    assert(selfOnly.coverageState=='SELF_ONLY' and calls.coverage==0)
+end)
 Test('warm skill projection keeps every returned layer detached', function()
     local h=Boot(); h:Death('Self','Enemy',101,'Hit')
     local first=h:Skill('name:self','Self'); h:Skill('name:Self') -- 两次读取后准入，第三次起只重建公开行。
@@ -219,6 +279,33 @@ Test('damage or unknown victims never fabricate skill kills', function()
     assert(#h:Skill('name:Self').skills==0)
     h:Fact({category='death',sourceName='Self',targetName='Unknown',targetKind='UNKNOWN'})
     h:Death('Self','Npc',101,'Hit'); assert(#h:Skill('name:Self').skills==0 and #h:Rank().rows==0)
+end)
+
+Test('hidden and single-skill lists read only the requested target maps', function()
+    local h=Boot()
+    for i=1,128 do h:Death('Self','Victim'..i,i%2+1,'Skill'..(i%2+1)) end
+    local function Read(filter)
+        return h:Rank({actorKey='name:Self',killTargetSkillKey=filter})
+    end
+    for i=1,20 do
+        local view=Read(false)
+        assert(view.actor.kills==128 and view.retainedTargets==128 and #view.skills==2)
+        for _,skill in ipairs(view.skills) do assert(skill.kills==64 and #skill.targets==0) end
+    end
+    assert(h.mapBuilds==0,'hidden lists enumerated victims')
+    local one=Read('id:1')
+    assert(#one.skills[1].targets==64 and #one.skills[2].targets==0 and h.mapBuilds==1)
+    local first=one.skills[1].targets[1].name
+    one.skills[1].targets[1].name='edited'
+    local missing=Read('id:999')
+    assert(#missing.skills[1].targets==0 and #missing.skills[2].targets==0 and h.mapBuilds==1)
+    local all=Read(nil)
+    assert(all.skills[1].targets[1].name==first and #all.skills[2].targets==64 and h.mapBuilds==2)
+    assert(#Read(false).skills[1].targets==0)
+    h:Death('Self','Victim2',1,'Skill1')
+    local updated=Read('id:1')
+    assert(updated.actor.kills==129 and updated.skills[1].targets[1].name=='Victim2' and updated.skills[1].targets[1].kills==2)
+    assert(#updated.skills[2].targets==0 and all.actor.kills==128 and h.mapBuilds==3)
 end)
 
 if baselinePath then

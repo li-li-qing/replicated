@@ -117,6 +117,16 @@ for _,route in ipairs({'combat.stats','combat.statistics_settings','combat.perso
         assert(history.revision==savedRevision and history.state.totals.damage==120 and history.state.totals.healing==80,'display switches must preserve history')
         local refreshed={};Index(page,refreshed)
         local tableHost=assert(refreshed.v3_personal_history_table_host)
+        local layouts,layoutCount={},0
+        local targets=assert(tree.v3_history_kill_targets)
+        for _,child in ipairs(tableHost.children) do
+            if child~=targets then
+                assert(child.kind=='TableView' and child.id:match('^v3_personal_history_table'))
+                layouts[child.id]=child
+                layoutCount=layoutCount+1
+            end
+        end
+        assert(layoutCount==4)
         for i=1,6 do
             assert(dps.Commands:SetTrackingEnabled('damage',false));assert(dps.Commands:SetTrackingEnabled('healing',false))
             local compactView=assert(VisibleHistoryTable(page))
@@ -127,7 +137,10 @@ for _,route in ipairs({'combat.stats','combat.statistics_settings','combat.perso
             end
             assert(dps.Commands:SetTrackingEnabled('damage',true));assert(dps.Commands:SetTrackingEnabled('healing',true))
         end
-        assert(#tableHost.children==4,'repeated setting changes must reuse the four bounded column layouts')
+        assert(#tableHost.children==layoutCount+1,'settings created additional history widgets')
+        for _,child in ipairs(tableHost.children) do
+            assert(child==targets or layouts[child.id]==child,'settings replaced a history widget')
+        end
         daily=assert(VisibleHistoryTable(page))
         local beforeReads,beforeWrites,beforeRevision=h.reads,h.writes,history.revision
         assert(from:SetValue('2026-10-07'));assert(to:SetValue('2026-10-07'))
@@ -212,12 +225,25 @@ assert(metric.OnFact(metric,{category='death',kind='kill_notice',sourceName='Gea
 local killOnly=S.Features.DPS:GetActorDetail({mode='PVP',side='friendly',actorKey='name:geartest',actorName='GearTest',metric='damage'})
 assert(killOnly.actor and #killOnly.abilities==1 and killOnly.abilities[1].name=='技能未确认','kill-only actor/unknown skill omitted')
 assert(killOnly.abilities[1].kills==1 and killOnly.abilities[1].killTargets[1].name=='ConfirmedPlayer')
-local page=assert(statsPage);assert(page:OnActivated())
+local page=assert(statsPage)
+local dps=S.Features.DPS
+local getDetail=dps.GetActorDetail
+local detailCalls,targetRequests=0,0
+function dps:GetActorDetail(request)
+    detailCalls=detailCalls+1
+    if request.killTargetSkillKey~=false then targetRequests=targetRequests+1 end
+    return getDetail(self,request)
+end
+assert(page:OnActivated())
 local tree={};Index(page,tree)
 assert(page:SelectActor(1));assert(Fields(tree.v3_dps_ability_table).kills,'skill kill count column missing')
+page.detailView='counterparts';assert(page:RefreshStats())
+page.detailView='skills';assert(page:RefreshStats())
+assert(detailCalls>0 and targetRequests==0,'opening overview or switching hidden victim views requested a name list')
 assert(tree.v3_dps_ability_table:SetSelectedIndex(1))
 assert(page.detailView=='kill_targets' and tree.v3_dps_skill_kill_targets_table.visible==true,'skill click did not open victims')
 assert(tree.v3_dps_skill_kill_targets_table:GetItem(1).name=='ConfirmedPlayer')
+assert(targetRequests>0,'victim view was served from hidden prebuilt rows')
 page.detailView='skills';assert(page:RefreshDetail())
 assert(tree.v3_dps_ability_table:ActivateItem(1,'click'),'selected skill cannot reopen its kill list')
 assert(page.detailView=='kill_targets' and page.selectedSkillKillKey=='__unknown_skill__')
@@ -228,6 +254,10 @@ for _,width in ipairs({940,620,480}) do
     assert(h:VisibleRect(tree.v3_dps_skill_kill_targets_table))
 end
 assert(page:OnDeactivated())
+local closedCalls=detailCalls
+for _=1,10 do S.Events:Publish('v3.combat_analytics.updated','kill') end
+assert(detailCalls==closedCalls,'closed statistics page requested actor details')
+dps.GetActorDetail=getDetail
 -- 同额同帧的野外荣誉分别记次；切换展示不改写已确认击杀，也不伪造击杀名单。
 local analytics=S.Services.CombatAnalyticsV3
 assert(S.Features.DPS:Enable('honor_ui_test'))

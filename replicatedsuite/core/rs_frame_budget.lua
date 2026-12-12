@@ -79,47 +79,17 @@ function B:BeginFrame(frameDtMs, backlogHealth, pendingBefore)
     local pressure = MaxPressure(DtPressure(dt), BACKLOG_PRESSURE[tostring(backlogHealth or "Normal")] or "Normal")
     local profile = PROFILE[pressure] or PROFILE.Normal
 
-    local old = self.current
-    self.previous = {
-        serial = self.frameSerial,
-        pressure = old.pressure,
-        frameDtMs = old.frameDtMs,
-        pendingBefore = old.pendingBefore,
-        pendingAfter = old.pendingAfter,
-        creditsTotal = old.creditsTotal,
-        creditsRemaining = old.creditsRemaining,
-        maxExecutions = old.maxExecutions,
-        granted = old.granted,
-        deferred = old.deferred,
-        criticalGranted = old.criticalGranted,
-        budgetedGranted = old.budgetedGranted,
-        budgetedCostUnits = old.budgetedCostUnits,
-        visualGranted = old.visualGranted,
-        visualCostUnits = old.visualCostUnits,
-        backgroundReserveRuns = old.backgroundReserveRuns,
-        starvationRuns = old.starvationRuns,
-    }
-
+    -- 预算只保留当前帧与上一帧。轮替内部记录，Describe 仍返回独立快照。
+    local previous, current = self.current, self.previous or {}
+    previous.serial = self.frameSerial
+    self.previous, self.current = previous, current
     self.frameSerial = self.frameSerial + 1
-    self.current = {
-        serial = self.frameSerial,
-        pressure = pressure,
-        frameDtMs = dt,
-        pendingBefore = math.max(0, math.floor(Finite(pendingBefore, 0))),
-        pendingAfter = 0,
-        creditsTotal = profile.credits,
-        creditsRemaining = profile.credits,
-        maxExecutions = profile.maxExecutions,
-        granted = 0,
-        deferred = 0,
-        criticalGranted = 0,
-        budgetedGranted = 0,
-        budgetedCostUnits = 0,
-        visualGranted = 0,
-        visualCostUnits = 0,
-        backgroundReserveRuns = 0,
-        starvationRuns = 0,
-    }
+    current.serial, current.pressure, current.frameDtMs = self.frameSerial, pressure, dt
+    current.pendingBefore, current.pendingAfter = math.max(0, math.floor(Finite(pendingBefore, 0))), 0
+    current.creditsTotal, current.creditsRemaining, current.maxExecutions = profile.credits, profile.credits, profile.maxExecutions
+    current.granted, current.deferred, current.criticalGranted, current.starvationRuns = 0, 0, 0, 0
+    current.budgetedGranted, current.budgetedCostUnits = 0, 0
+    current.visualGranted, current.visualCostUnits, current.backgroundReserveRuns = 0, 0, 0
     self.totals.frames = (tonumber(self.totals.frames) or 0) + 1
     return pressure
 end

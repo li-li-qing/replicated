@@ -209,12 +209,19 @@ function F:SetCollectionScope(scope)
     local loaded,loadErr=self:EnsureStoreLoaded();if loaded~=true then return false,loadErr end
     local old=self:GetCollectionScope();if old==scope then return true end
     local a=Analytics()
+    local function ApplyScope(value)
+        local ok,err=a:ApplyCollectionScope(value)
+        if not ok then return false,err end
+        local dps=S.Features.DPS
+        if dps and dps.relationHeld then return dps:_AcquireRelation(value) end
+        return true
+    end
     local ok,err=self:MutateAnalyticsStore(function()
         self.State.collectionScope=scope
-        return a:ApplyCollectionScope(scope)
+        return ApplyScope(scope)
     end,300,"statistics_scope",true)
     if ok~=true then
-        local restored,restoreErr=a:ApplyCollectionScope(old)
+        local restored,restoreErr=ApplyScope(old)
         if restored~=true then return false,tostring(err).."; scope rollback: "..tostring(restoreErr) end
         return false,err
     end
@@ -230,7 +237,8 @@ end
 Analytics():SetStatisticsPolicy(function()
     local ok,err=F:EnsureStoreLoaded();if ok~=true then return nil,err end
     if not F.PersonalHistory then return nil,"personal history unavailable" end
-    ok,err=F.PersonalHistory:EnsureLoaded(true);if ok~=true then return nil,err end
+    -- 历史校验失败只隔离长期记录，不能阻止独立的实时统计；原 Store 的错误和写保护仍由 Persistence 保留。
+    local historyReady=F.PersonalHistory:EnsureLoaded(true)
     local ids={"kills"}
     local dps=S.Features and S.Features.DPS
     local trackAmounts=true
@@ -240,7 +248,7 @@ Analytics():SetStatisticsPolicy(function()
     end
     -- 击杀/死亡直接写个人历史，不依赖金额指标；只记战绩时真正释放 DPS 和金额历史的事件消费者。
     if trackAmounts then
-        ids[#ids+1]="personal_history"
+        if historyReady==true then ids[#ids+1]="personal_history" end
         if Analytics():GetMetric("dps_core")~=nil then ids[#ids+1]="dps_core" end
     end
     return {metrics=ids,scope=F:GetCollectionScope()}

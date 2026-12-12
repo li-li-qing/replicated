@@ -50,13 +50,15 @@ Test('four column labels distinguish self target without category correction mut
     local S,F,ui=Build();local labels={player_buff='自身 Buff',player_debuff='自身 Debuff',target_buff='目标 Buff',target_debuff='目标 Debuff'}
     for _,c in ipairs(ui.widgets.v3_buff_display_tracking_table.spec.columns)do if labels[c.id]then assert(c.title==labels[c.id])end end
     assert(ui.widgets.v3_buff_classify_buff==nil,'manual selected-row controls crowd the grid')
-    assert(F:SetClassification(21,'debuff'));assert(F:SetTrackedPlacement(21,'player','buff',true));assert(F:GetClassification()[21]=='debuff','placement rewrote metadata')
+    assert(F:SetClassification(21,'debuff'))
+    assert(not F:SetTrackedPlacement(21,'player','buff',true) and F:SetTrackedPlacement(21,'player','debuff',true))
+    assert(F:GetClassification()[21]=='debuff','placement rewrote metadata')
 end)
 Test('compact tracker source uses selection-first four-channel contract',function()
     local f=assert(io.open('presentation/v3/widgets/rs_v3_buff_display_widget.lua','rb'));local source=f:read('*a');f:close()
     for _,id in ipairs({'v3_buff_widget_player_buff','v3_buff_widget_player_debuff','v3_buff_widget_target_buff','v3_buff_widget_target_debuff'}) do assert(source:find(id,1,true),id..' missing') end
     assert(source:find('unsetLabel="取消目标 Buff"',1,true),'compact target buff cancel action label missing')
-    assert(source:find('active and def.unsetLabel or def.setLabel',1,true),'compact channel label is not driven by authoritative tracking state')
+    assert(source:find('Feature:GetTrackedPlacementState',1,true),'compact channel label is not driven by authoritative tracking state')
     assert(source:find('selectedRow',1,true),'compact selection state missing')
     assert(not source:find('SetTrackedId(tonumber(item.id)',1,true),'compact row activation still toggles global tracking')
 end)

@@ -48,6 +48,33 @@ Test('daily name capacity reports omitted kills without discarding retained name
     result=assert(h.H:GetKillTargets('2026-10-07'))
     assert(#result.rows==128 and result.omitted==1,'capacity result did not survive reload')
 end)
+Test('loaded kill names accept repeats and new dates without recounting retained names',function()
+    local h=Boot();dofile('features/combat/analytics/rs_combat_history_kill_targets.lua')
+    assert(h.H:GetKillTargets('2026-10-07'))
+    local store=h.P:GetStore('v3.combat_history_kill_targets')
+    local input={days={}}
+    for day=1,31 do
+        local names={};for i=1,128 do names['Player'..i]=1 end
+        input.days[('2026-10-%02d'):format(day)]={names=names,omitted=0}
+    end
+    store.apply(input)
+    local original=pairs
+    local visits=0
+    pairs=function(t)
+        if rawget(t,'Player1') or rawget(t,'2026-10-01') then visits=visits+1 end
+        return original(t)
+    end
+    local ok,err=pcall(function()
+        assert(h.H:RecordKillTarget('2026-10-01','Player1'))
+        for i=1,33 do assert(h.H:RecordKillTarget('2026-11-01','Player'..i)) end
+    end)
+    pairs=original
+    assert(ok,err);assert(visits==0,'insert rescanned names or dates')
+    local result=assert(h.H:GetKillTargets('2026-11-01'))
+    assert(#result.rows==32 and result.omitted==1)
+    local snapshot=store.get();snapshot.days['2026-10-01'].names.Player1=1000
+    assert(store.get().days['2026-10-01'].names.Player1==2,'save snapshot aliases live counters')
+end)
 Test('genuine schema1 migrates without losing any old counts',function()
     local h=Boot();h.disk[h.key]=dofile('tools/fixtures/combat_history_schema1_20261007.lua')
     local stamped=h.disk[h.key].__rsmeta.encodedFingerprint;local clears=h.clears

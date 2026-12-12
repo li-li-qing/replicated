@@ -11,9 +11,10 @@ H.KillTargetsStoreId=ID
 local MAX_DAYS,MAX_NAMES,MAX_ENTRIES=2048,128,4000
 local state={days={}}
 local revision=0
-local entries=0
+local dayCount,entries,nameCounts=0,0,{}
 local function Normalize(value)
     local out={days={}}
+    local counts,total={},0
     local days=type(value)=='table' and value.days or nil
     local dates={}
     for date,row in pairs(type(days)=='table' and days or {}) do
@@ -27,19 +28,20 @@ local function Normalize(value)
             if type(name)=='string' and #name>0 and #name<=128 and C.counter(n)>0 then keys[#keys+1]=name end
         end
         table.sort(keys)
-        for index,name in ipairs(keys) do if index<=MAX_NAMES then names[name]=C.counter(source.names[name]) end end
+        local count=math.min(#keys,MAX_NAMES)
+        for index=1,count do local name=keys[index];names[name]=C.counter(source.names[name]) end
         out.days[date]={names=names,omitted=C.counter(source.omitted)}
+        counts[date],total=count,total+count
     end
-    return out
+    return out,math.min(#dates,MAX_DAYS),total,counts
 end
 local store,registrationError=P:RegisterV3Store({id=ID,owner=ID,scope=P.Scope.Character,lifetime=P.Lifetime.Permanent,
     schemaVersion=1,legacySchemaVersion=0,key=(P.V3KeyPrefix or 'rs.v3.')..'combat_history_kill_targets',
     budget={maxDepth=5,maxNodes=300000,maxStringBytes=4000000,maxEntriesPerTable=2048},
     transportVersion=7,nativeByteBudget=15000,nativePaged=true,
-    default=function()return Normalize(nil)end,get=function()return Normalize(state)end,
+    default=function()return {days={}} end,get=function()return S.Utils.DeepCopy(state)end,
     apply=function(value)
-        state=Normalize(value);entries=0
-        for _,row in pairs(state.days)do for _ in pairs(row.names)do entries=entries+1 end end
+        state,dayCount,entries,nameCounts=Normalize(value)
         revision=revision+1
     end})
 local function Load()
@@ -54,17 +56,19 @@ function H:RecordKillTarget(date,name)
     if not (C.validDate(date) or date=='unknown') or type(name)~='string' or #name==0 or #name>128 then return false end
     local ok,err=Load();if not ok then self.killTargetsError=err;return false,err end
     local row=state.days[date]
-    if not row then
-        local n=0;for _ in pairs(state.days)do n=n+1 end
-        if n>=MAX_DAYS then self.killTargetsError='击杀名单日期容量已满';return false,self.killTargetsError end
+    if not row and dayCount>=MAX_DAYS then
+        self.killTargetsError='击杀名单日期容量已满';return false,self.killTargetsError
     end
     ok,err=P:MarkDirty(ID,5000,'personal_kill_target')
     if ok~=true then self.killTargetsError=err;return false,err end
-    if not row then row={names={},omitted=0};state.days[date]=row end
+    if not row then
+        row={names={},omitted=0};state.days[date]=row
+        dayCount=dayCount+1;nameCounts[date]=0
+    end
     if row.names[name] then row.names[name]=row.names[name]+1
     else
-        local n=0;for _ in pairs(row.names)do n=n+1 end
-        if n>=MAX_NAMES or entries>=MAX_ENTRIES then row.omitted=row.omitted+1 else row.names[name]=1;entries=entries+1 end
+        if nameCounts[date]>=MAX_NAMES or entries>=MAX_ENTRIES then row.omitted=row.omitted+1
+        else row.names[name]=1;entries=entries+1;nameCounts[date]=nameCounts[date]+1 end
     end
     revision=revision+1;self.killTargetsError=nil
     return true

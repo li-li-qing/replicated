@@ -36,6 +36,14 @@ local function SeedFromBuffLibrary()
         if category ~= nil then Seed(id, category, "normal", record.name, "skill_effects", "verified_static") end
     end
 end
+local function SeedFromTrackingReview()
+    local library = S.Data and S.Data.SkillEffects
+    for id, effect in pairs(library and library.trackingEffects or {}) do
+        if NormalizeCategory(effect.kind) ~= nil then
+            Seed(id, effect.kind, effect.detectionSource, effect.name, "status_tracking_review", "verified_static")
+        end
+    end
+end
 local function SeedFromPlates()
     local plates = S.GameIds and S.GameIds.Plates or {}
     local corrections = type(plates.EffectTimerCorrections) == "table" and plates.EffectTimerCorrections.hidden or {}
@@ -147,4 +155,5 @@ function Classification:GetHealth()
 end
 
 SeedFromBuffLibrary()
+SeedFromTrackingReview()
 SeedFromPlates()

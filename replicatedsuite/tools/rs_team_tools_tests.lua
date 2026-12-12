@@ -420,12 +420,14 @@ Test("T4C: TeamRoster bounded settle refresh catches late native slots", functio
         assert(S.Scheduler.tasks[Roster.settleTask] ~= nil, "bounded settle refresh was not scheduled")
 
         assert(S.Scheduler:RunTask(Roster.refreshTask) == true, "primary roster refresh failed")
+        while Roster.scanJob do assert(S.Scheduler:RunTask("v3_team_roster_slice")) end
         local first = Roster:GetSnapshot()
         assert(#first.members == 1, "primary early snapshot should contain only the local player seed")
         assert((tonumber(first.members[1].teamIndex) or 0) == 0, "early player seed must not pretend a real team slot exists")
 
         rosterReady = true
         assert(S.Scheduler:RunTask(Roster.settleTask) == true, "settle roster refresh failed")
+        while Roster.scanJob do assert(S.Scheduler:RunTask("v3_team_roster_slice")) end
         local settled = Roster:GetSnapshot()
         assert(#settled.members == 1, "settled snapshot should still contain one canonical player row")
         assert(tonumber(settled.members[1].teamIndex) == 1 and tonumber(settled.members[1].memberIndex) == 1,
@@ -740,6 +742,9 @@ Test("T12: repeated candidates retain aura timer; incomplete trees are observabl
     assert(evidence.candidateScan.members[1].error == "ability_templates_incomplete")
     mockUnit.abilityTemplates.team_1_1={{index=14},{index=1},{index=2}}
     Sac:ScanSacCandidates("valid_again")
+    S.Events:Dispatch("BUFF_UPDATE","add","mate")
+    S.Events:Dispatch("BUFF_UPDATE","remove","slave")
+    assert(not S.Scheduler.tasks.v3_team_tools_sac_aura_edge,"pet/vehicle triggered raid-wide scan")
     S.Events:Dispatch("BUFF_UPDATE")
     local edge=assert(S.Scheduler.tasks.v3_team_tools_sac_aura_edge)
     S.Events:Dispatch("BUFF_UPDATE")
@@ -839,7 +844,7 @@ Test("T17: valid native player/raid points survive mismatched camera space", fun
         local overlay=S.UIV3.TeamSacOverlay
         assert(Visuals.activeCount==2,"both native buffs must match before testing visibility")
         assert(overlay.lastVisible==2,"valid player/raid screen points were suppressed by camera-space math")
-        assert(overlay.pool[1].window.shown and overlay.pool[2].window.shown,"markers were not shown")
+        assert(overlay.byToken.player.window.shown and overlay.byToken.team_1_1.window.shown,"markers were not shown")
         mockUnit.GetUnitScreenPosition=function()return 500,300,-1 end
         overlay:VisualTick()
         assert(overlay.lastVisible==0,"native negative depth must still hide behind-camera units")
@@ -851,6 +856,204 @@ Test("T17: valid native player/raid points survive mismatched camera space", fun
     UIParent.GetViewCameraPos,UIParent.GetViewCameraDir,UIParent.GetViewCameraFov=originalPos,originalDir,originalFov
     mockUnit.GetUnitScreenPosition=originalScreen
     if not ok then error(err) end
+end)
+
+Test("T18: joint raid snapshot commits atomically and coalesces combat roster notifications", function()
+    local original = mockUnit.UnitName
+    local reads, maxReads, passes = 0, 0, 1
+    local function run()
+        mockUnit.UnitName = function(_, token)
+            reads = reads + 1
+            if token == "player" then return "Member001" end
+            local team, member = token:match("^team_(%d+)_(%d+)$")
+            if not team then team, member = 1, token:match("^team(%d+)$") end
+            if member then return ("Member%03d"):format((tonumber(team)-1)*50+tonumber(member)) end
+        end
+        assert(S.FeatureRuntime:Disable(Sac.Id, "roster_load"))
+        assert(S.FeatureRuntime:Enable(Feature.Id, "roster_load"))
+        assert(Feature.Commands:SetAutoRoleEnabled(true))
+        assert(Roster:AcquireConsumer("test_full_joint_roster"))
+        local old, revision = Roster.ordered, Roster.revision
+        S.Events:Dispatch("TEAM_MEMBERS_CHANGED", "refreshed")
+        local primary = assert(S.Scheduler.tasks[Roster.refreshTask])
+        local settle = assert(S.Scheduler.tasks[Roster.settleTask])
+        for i=1,200 do S.Events:Dispatch("TEAM_MEMBERS_CHANGED","refreshed") end
+        assert(S.Scheduler.tasks[Roster.refreshTask] == primary, "roster storm postponed initial refresh")
+        assert(S.Scheduler.tasks[Roster.settleTask] == settle, "roster storm kept replacing settle tasks")
+        assert(S.Scheduler:RunTask(Roster.refreshTask))
+        maxReads = reads
+        while Roster.scanJob do
+            assert(Roster.ordered == old and Roster.revision == revision, "partial raid snapshot published")
+            reads = 0
+            assert(S.Scheduler:RunTask("v3_team_roster_slice"))
+            maxReads, passes = math.max(maxReads, reads), passes+1
+            assert(passes<=18, "roster scan did not finish")
+        end
+        local team, member = Roster:GetPlayerSlot()
+        assert(#Roster.ordered==100 and team==1 and member==1 and Roster.ordered[100].name=="Member100")
+        assert(Roster.visibleTeamIndex==1 and maxReads<=25 and passes==17)
+        local roleTask="v3_team_auto_role_apply"
+        S.Scheduler:RemoveTask(roleTask)
+        S.Events:Publish("v3.team_roster.updated", Roster.revision, "other_member")
+        assert(not S.Scheduler.tasks[roleTask], "other raid members triggered auto role")
+        print(("    joint roster: %d batches, peak %d native name reads"):format(passes,maxReads))
+        assert(Roster:ReleaseConsumer("test_full_joint_roster"))
+    end
+    local ok, err = xpcall(run, debug.traceback)
+    mockUnit.UnitName = original
+    assert(ok, err)
+end)
+
+Test("T19: 100 dancers, burst edges, target switching, slot reuse and teardown", function()
+    local overlay, aura = S.UIV3.TeamSacOverlay, S.Services.AuraObservationV3
+    local project = S.Services.ScreenProjectionV3
+    local oldClass,oldFind,oldProject = mockUnit.GetTargetAbilityTemplates,aura.FindUnitBuffId,project.ProjectUnitBatch
+    local classReads, reads, projections = 0, {}, {}
+    local coverage = {available=true,reliable=true}
+    local function run()
+        mockUnit.GetTargetAbilityTemplates = function() classReads=classReads+1;return {{index=14},{index=1},{index=2}} end
+        aura.FindUnitBuffId = function(_,token)
+            reads[#reads+1]=token
+            return 30098,coverage
+        end
+        project.ProjectUnitBatch = function(_,tokens)
+            local result={}
+            for _,token in ipairs(tokens) do
+                assert(not result[token],"unit projected twice in one batch")
+                result[token]={visible=true,x=500,y=300}
+            end
+            projections[#projections+1]={count=#tokens,points=result}
+            assert(#tokens<=16,"oversized HUD batch")
+            return result,"native"
+        end
+        local target100, target90 = Roster.ordered[100].unitToken, Roster.ordered[90].unitToken
+        mockUnit.names.target = "Member100"
+        assert(S.FeatureRuntime:Enable(Sac.Id,"large_raid"))
+        assert(Sac.Commands:SetSacHighlightEnabled(true))
+        assert(classReads<=4 and Visuals.classJob)
+        local classPasses=1
+        while Visuals.classJob do
+            classReads=0
+            assert(S.Scheduler:RunTask("v3_team_tools_sac_candidate_slice"))
+            classPasses=classPasses+1
+            assert(classReads<=4 and classPasses<=25)
+        end
+        assert(Visuals.candidateCount==100 and classPasses==25)
+        assert(#reads==2 and reads[1]=="player" and reads[2]==target100)
+        local seen,passes={player=true,[target100]=true},1
+        while Visuals.buffJob do
+            reads={}
+            assert(S.Scheduler:RunTask("v3_team_tools_sac_buff_slice"))
+            for _,token in ipairs(reads) do assert(not seen[token],"duplicate read in clean sweep");seen[token]=true end
+            passes=passes+1
+            assert(#reads<=2 and passes<=52)
+        end
+        assert(Visuals.activeCount==100 and overlay.lastVisible==100 and #overlay.active==100)
+        assert(overlay.byToken[target100].window.shown and overlay.metrics.allocations==100)
+        local _, desiredInterval=Sac:GetSacOverlaySettings()
+        assert(S.Scheduler.tasks[overlay.taskName].intervalMs==math.max(1,math.floor(desiredInterval/7)))
+        local displayed={}
+        for i=1,8 do
+            assert(overlay:VisualTick())
+            local batch=projections[#projections]
+            assert(batch.count==16 and batch.points.player and batch.points[target100])
+            for token in pairs(batch.points) do displayed[token]=true end
+        end
+        for token in pairs(seen) do assert(displayed[token],"HUD rotation starved "..token) end
+        reads={}
+        mockUnit.names.target="Enemy"
+        for i=1,30 do S.Events:Dispatch("TARGET_CHANGED") end
+        assert(S.Scheduler:RunTask("v3_team_tools_sac_target"))
+        assert(#reads==0 and not Visuals.buffJob,"unrelated target triggered team aura reads")
+        mockUnit.names.target="Member100"
+        S.Events:Dispatch("TARGET_CHANGED")
+        assert(S.Scheduler:RunTask("v3_team_tools_sac_target"))
+        assert(#reads==1 and reads[1]==target100 and not Visuals.buffJob,"targeted refresh scanned other members")
+        reads={}
+        for i=1,1000 do S.Events:Dispatch("BUFF_UPDATE") end
+        assert(#reads==0 and not Visuals.buffJob,"event callback synchronously read raid buffs")
+        assert(S.Scheduler:RunTask("v3_team_tools_sac_aura_edge"))
+        assert(#reads==2 and reads[2]==target100)
+        mockUnit.names.target="Member090"
+        for i=1,30 do S.Events:Dispatch("TARGET_CHANGED") end
+        local switched, visited = false, {}
+        local busyPasses=0
+        while Visuals.buffJob do
+            reads={}
+            assert(S.Scheduler:RunTask("v3_team_tools_sac_buff_slice"))
+            busyPasses=busyPasses+1
+            assert(#reads<=2 and busyPasses<=110,"flood starved team scan")
+            for _,token in ipairs(reads) do
+                visited[token]=true
+                if token==target90 then switched=true end
+            end
+            if busyPasses==2 then assert(switched,"new selected candidate was not prioritized") end
+            if Visuals.buffJob then Sac:ScanSacAuras("buff_update") end
+        end
+        assert(visited[Roster.ordered[99].unitToken],"team tail missed during priority events")
+        overlay:VisualTick()
+        assert(projections[#projections].points[target90],"selected target lost HUD cadence")
+        local oldMarker=overlay.byToken[target100]
+        Roster.members.member100=nil
+        Roster.ordered[100]={unitToken=target100,name="Replacement",teamIndex=2,memberIndex=50}
+        Roster.members.replacement=Roster.ordered[100]
+        Roster.revision=Roster.revision+1
+        S.Events:Publish("v3.team_roster.updated",Roster.revision,"slot_reused")
+        assert(not Visuals.active[target100] and not overlay.byToken[target100] and not oldMarker.window.shown)
+        local classTask=assert(S.Scheduler.tasks.v3_team_tools_sac_candidate_slice)
+        assert(S.FeatureRuntime:Disable(Sac.Id,"large_raid_end"))
+        assert(not Visuals.buffJob and not Visuals.classJob and not overlay.running and overlay.lastVisible==0)
+        for _,name in ipairs({"v3_team_tools_sac_candidate_slice","v3_team_tools_sac_buff_slice","v3_team_tools_sac_aura_edge"}) do
+            assert(not S.Scheduler.tasks[name])
+        end
+        assert(S.FeatureRuntime:Enable(Sac.Id,"restart_large_raid"))
+        local restarted=assert(Visuals.classJob)
+        classTask.callback()
+        assert(Visuals.classJob==restarted and restarted.index==5 and Visuals.activeCount==0)
+        assert(S.FeatureRuntime:Disable(Sac.Id,"end_test"))
+        print(("    %d dancers, %d clean Buff batches, %d batches under repeated events; HUD batches <=16"):format(100,passes,busyPasses))
+    end
+    local ok,err=xpcall(run,debug.traceback)
+    mockUnit.GetTargetAbilityTemplates,aura.FindUnitBuffId,project.ProjectUnitBatch=oldClass,oldFind,oldProject
+    assert(ok,err)
+end)
+
+Test("T20: two candidates per batch with 96 live Buff slots each", function()
+    local aura=S.Services.AuraObservationV3
+    local oldClass, oldCount, oldBuff = mockUnit.GetTargetAbilityTemplates, mockUnit.UnitBuffCount, mockUnit.UnitBuff
+    local oldTip = mockUnit.UnitBuffTooltip
+    local counts, slots, tips, totalSlots, peakCalls = 0, 0, 0, 0, 0
+    local other, dance = {buff_id=777}, {buff_id=30098}
+    local function measure()
+        assert(counts<=2 and slots<=192 and tips==0, "native Buff batch exceeded budget")
+        peakCalls = math.max(peakCalls, counts+slots)
+        totalSlots = totalSlots+slots
+        counts,slots=0,0
+    end
+    local function run()
+        h.ms=h.ms+500
+        aura.cache={}
+        mockUnit.GetTargetAbilityTemplates=function() return {{index=14},{index=1},{index=2}} end
+        mockUnit.UnitBuffCount=function() counts=counts+1;return 96 end
+        mockUnit.UnitBuff=function(_,_,index) slots=slots+1;return index==96 and dance or other end
+        mockUnit.UnitBuffTooltip=function() tips=tips+1 end
+        assert(S.FeatureRuntime:Enable(Sac.Id,"native_raid"))
+        assert(Sac.Commands:SetSacHighlightEnabled(true))
+        measure()
+        for pass=1,80 do
+            if Visuals.classJob then assert(S.Scheduler:RunTask("v3_team_tools_sac_candidate_slice"))
+            elseif Visuals.buffJob then assert(S.Scheduler:RunTask("v3_team_tools_sac_buff_slice"))
+            else break end
+            measure()
+        end
+        assert(not Visuals.classJob and not Visuals.buffJob and Visuals.activeCount==100)
+        assert(totalSlots==9600 and peakCalls==194, "incomplete or repeated native sweep")
+        print(("    native fixture: %d/9600 Buff slots, peak %d count/data calls per batch"):format(totalSlots,peakCalls))
+        assert(S.FeatureRuntime:Disable(Sac.Id,"native_raid_end"))
+    end
+    local ok,err=xpcall(run,debug.traceback)
+    mockUnit.GetTargetAbilityTemplates,mockUnit.UnitBuffCount,mockUnit.UnitBuff,mockUnit.UnitBuffTooltip=oldClass,oldCount,oldBuff,oldTip
+    assert(ok,err)
 end)
 
 print(string.format("\nTeam Tools & Visuals Test Results: %d/%d passed", passed, total))

@@ -1104,6 +1104,15 @@ local function MigrateState(value, fromSchema)
     return out
 end
 
+local function CatalogRecoveryCategory(entry, version)
+    local category = entry.category
+    if version ~= nil and entry.categoryVersion ~= nil and version < entry.categoryVersion then
+        category = entry.previousCategory
+    end
+    if category == "buff" or category == "debuff" then return category end
+    return "auto"
+end
+
 -- T4 物理恢复仅接受当前 Store/owner、Framework3/schema8/Transport4 和 missing_chunk_v4。
 -- 优先用完整 twin；双方同段丢失时，才可用 importedPacks 对应的静态 Catalog 生成有限候选，count 与所有幸存 chunk 必须逐字相等。
 -- Core 仍重新解码并验证 envelope/业务指纹、预算、迁移和 Apply；不能用目录覆盖用户配置或从 Hash 反推 ID。
@@ -1243,8 +1252,7 @@ local function RecoverSchema8ScopedTransport4(raw, transportError)
                 if type(entry) == "table" and entry.kind == "effect"
                     and (tonumber(entry.introducedVersion) or 0) <= importedVersion then
                     local id = math.floor(tonumber(entry.id) or 0)
-                    local category = entry.category
-                    if category ~= "buff" and category ~= "debuff" then category = "auto" end
+                    local category = CatalogRecoveryCategory(entry, importedVersion)
                     if id > 0 and seen[category][id] ~= true then
                         seen[category][id] = true
                         lists[category][#lists[category] + 1] = id
@@ -1268,8 +1276,7 @@ local function RecoverSchema8ScopedTransport4(raw, transportError)
             if type(entry) == "table" and entry.kind == "effect"
                 and (maxVersion == nil or (tonumber(entry.introducedVersion) or 0) <= maxVersion) then
                 local id = math.floor(tonumber(entry.id) or 0)
-                local category = entry.category
-                if category ~= "buff" and category ~= "debuff" then category = "auto" end
+                local category = CatalogRecoveryCategory(entry, maxVersion)
                 if id > 0 and seen[category][id] ~= true then
                     seen[category][id] = true
                     lists[category][#lists[category] + 1] = id
@@ -1485,6 +1492,14 @@ local function RecoverSchema8ScopedTransport4(raw, transportError)
             local rec = GetSinglePackCandidates("recommended", allVersion)
             local baseIds, recIds = base and base[category] or nil, rec and rec[category] or nil
             if IsSubset(baseIds or {}, recIds or {}) then Consider("recommended_fallback", recIds) end
+        end
+
+        -- 缺少可靠水位时，新目录无法重建 v2 的分组；旧目录也必须通过 count、幸存块和原指纹验证。
+        if #matches == 0 and (tonumber(catalog and catalog.version) or 0) > 2 then
+            for _, key in ipairs({ "all", "recommended" }) do
+                local lists = GetSinglePackCandidates(key, 2)
+                Consider("pack:" .. key .. "@2", lists and lists[category] or nil)
+            end
         end
 
         if #matches == 0 then

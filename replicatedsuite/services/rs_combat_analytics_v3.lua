@@ -92,6 +92,7 @@ function A:RegisterMetric(spec)
         suspended = spec.suspended == true,
         nativeEvents = type(spec.nativeEvents) == "table" and spec.nativeEvents or {}, factCategories = NormalizeCategorySet(spec.factCategories),
         OnFact = type(spec.OnFact) == "function" and spec.OnFact or nil,
+        OnDamageEvidence = type(spec.OnDamageEvidence) == "function" and spec.OnDamageEvidence or nil,
         OnNativeFact = type(spec.OnNativeFact) == "function" and spec.OnNativeFact or nil,
         GetProjection = type(spec.GetProjection) == "function" and spec.GetProjection or nil,
         Reset = type(spec.Reset) == "function" and spec.Reset or nil,
@@ -375,6 +376,7 @@ function A:_SubscribeBus()
     if ok ~= true then return false, err end
     self.busSubscribed = true
     self.busScope = self.collectionScope
+    self:_SetBusFactInterest(bus)
     return true
 end
 function A:_UnsubscribeBus()
@@ -431,6 +433,25 @@ function A:_CompilePlans(activeSet)
     end
     return order, factPlans, nativePlans
 end
+-- 只有伤害计划仅含一个支持标量证据的指标时才使用。死亡/荣誉以及金额统计仍走各自完整入口。
+local function DispatchDamageEvidence(self,sourceName,sourceId,targetName,targetId,targetKind,amount,at)
+    local metric=self.damageEvidenceMetric
+    local fromSelf=self:IsSelfActor(sourceName,sourceId)
+    if self:GetCollectionScope()=="self" and not fromSelf and not self:IsSelfActor(targetName,targetId) then return end
+    self.factsReceived=self.factsReceived+1
+    self.metricDispatches=self.metricDispatches+1
+    local ok,changed=pcall(metric.OnDamageEvidence,metric,sourceName,targetName,targetKind,amount,at,fromSelf)
+    if not ok then
+        self.metricErrors=self.metricErrors+1
+        Emit("error","COMBAT_METRIC_FAILED","战斗分析指标处理失败",{metric=metric.id,error=tostring(changed)})
+    elseif changed==true then self:_SchedulePublish("combat_fact") end
+end
+function A:_SetBusFactInterest(bus)
+    if type(bus.SetFactInterest) ~= "function" then return end
+    local interest={}
+    for category,plan in pairs(self.factPlans) do interest[category]=#plan>0 end
+    bus:SetFactInterest(self,interest,self.damageEvidenceMetric and {observe=DispatchDamageEvidence})
+end
 function A:_ApplyActiveSet(activeSet, reason)
     local previous = self.activeMetrics
     for id in pairs(previous) do
@@ -448,6 +469,11 @@ function A:_ApplyActiveSet(activeSet, reason)
     end
     local order, factPlans, nativePlans = self:_CompilePlans(activeSet)
     self.activeMetrics, self.activeMetricOrder, self.factPlans, self.nativePlans = activeSet, order, factPlans, nativePlans
+    local damage=factPlans.damage
+    local single=#damage==1 and self.metrics[damage[1]]
+    self.damageEvidenceMetric=single and type(single.OnDamageEvidence)=="function" and single or nil
+    local bus = S.Services.CombatEventBusV3
+    if self.busSubscribed and bus then self:_SetBusFactInterest(bus) end
     self:_ReconcileNative(activeSet)
     return true
 end
@@ -486,6 +512,7 @@ local lease, leaseErr = S.Demand:Create({
             end
         end
         A.activeMetrics,A.activeMetricOrder,A.factPlans,A.nativePlans={},{},{},{}
+        A.damageEvidenceMetric=nil
         A.publishScheduled=false
         if S.Scheduler and type(S.Scheduler.RemoveTask)=="function" then S.Scheduler:RemoveTask(A.publishTask) end
         return ok

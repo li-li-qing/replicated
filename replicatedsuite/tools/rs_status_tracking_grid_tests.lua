@@ -7,6 +7,7 @@ local function T(name,fn)local ok,e=xpcall(fn,debug.traceback);if ok then passed
 local Boot=dofile('tools/rs_pvp_hud_test_host.lua')
 local function Build()
     local h,S,F=Boot();assert(F:EnsureStoreLoaded());dofile('features/combat/buff_display/rs_buff_display_transfer_v2.lua')
+    dofile('core/rs_report_copy_transport.lua')
     h.ms=0;S.NowMs=function()return h.ms end
     F.projections={player={{id=21,key='player:21',name='自己状态',category='buff',timeText='10'}},target={{id=82,key='target:82',name='目标状态',category='debuff',timeText='5'}}}
     F.coverage={player={available=true},target={available=true}};F.revision=F.revision+1
@@ -29,26 +30,71 @@ T('first entry shows current own and target only despite 400 saved states',funct
     assert(#tabs==4 and tabs[1].text=='状态追踪' and tabs[4].value=='library','duplicate adding/tracked tab entry remains')
     assert(ui.widgets.v3_buff_manage_view.spec.set('tracked'));assert(#ui.widgets.v3_buff_display_tracking_table.items==400)
 end)
-T('four red green row toggles are independent persist and use bound row identity',function()
+T('saved auto only checks the verified polarity on each tracked scope',function()
+    local h,S,F,ui,page=Build();local id=21
+    assert(F:SetTrackedId(id,'auto',true))
+    assert(page:Refresh())
+    local tableId='v3_buff_display_tracking_table';local row=ui.widgets[tableId].items[1]
+    for _,scope in ipairs({'player','target'}) do
+        assert(Col(ui,tableId,scope..'_buff').getTone(row)=='green')
+        assert(Col(ui,tableId,scope..'_debuff').getTone(row)~='green','Auto marks both polarities for '..scope)
+    end
+    assert(Col(ui,tableId,'player_buff').onClick(row))
+    assert(not F:IsTrackedId(id,nil,'player') and F:IsTrackedPlacement(id,'target','buff'))
+    local _,_,cold=Boot({disk=h.disk});assert(cold:EnsureStoreLoaded())
+    assert(not cold:IsTrackedId(id,nil,'player') and cold:IsTrackedId(id,nil,'target'))
+end)
+T('unclassified pack effects keep auto selected without checking both categories',function()
+    local h,S,F,ui,page=Build();assert(F:ImportBuiltinPack('all',false))
+    assert(ui.widgets.v3_buff_manage_view.spec.set('library'))
+    local tableId='v3_buff_library_table';local rows=ui.widgets[tableId].items
+    local pending=0
+    for _,row in ipairs(rows) do
+        if row.tracked and row.category=='unknown' then
+            for _,scope in ipairs({'player','target'}) do
+                assert(Col(ui,tableId,scope..'_buff').getText(row)=='待分类','saved Auto looks like a Buff')
+                assert(Col(ui,tableId,scope..'_debuff').getTone(row)~='green','saved Auto looks like a Debuff')
+            end
+            pending=pending+1
+        end
+    end
+    assert(pending==#F:GetTracked('auto','player') and pending>10,'test missed imported Auto entries')
+end)
+T('older overlapping entries follow one classification and unresolved IDs can be assigned once',function()
+    local h,S,F,ui,page=Build();local unknown=2000021
+    assert(F:SetTrackedChannel(21,'player','buff',true))
+    assert(F:SetTrackedChannel(21,'player','debuff',true))
+    assert(F:IsTrackedPlacement(21,'player','buff') and not F:IsTrackedPlacement(21,'player','debuff'),'native Buff still double checked')
+    assert(F:SetTrackedChannel(unknown,'player','debuff',true));assert(F:SetTrackedChannel(unknown,'target','buff',true))
+    assert(not F:IsTrackedPlacement(unknown,'player','debuff') and not F:IsTrackedPlacement(unknown,'target','buff'),'ambiguous legacy choices picked two categories')
+    assert(F.Commands:SetTrackedPlacement(unknown,'player','buff',true))
+    assert(F:IsTrackedPlacement(unknown,'player','buff') and F:IsTrackedPlacement(unknown,'target','buff'))
+    assert(F.Commands:SetTrackedPlacement(unknown,'target','debuff',true))
+    for _,scope in ipairs({'player','target'}) do
+        assert(F:IsTrackedPlacement(unknown,scope,'debuff') and not F:IsTrackedPlacement(unknown,scope,'buff'))
+    end
+end)
+T('confirmed category is exclusive while the two scope toggles use bound row identity',function()
     local h,S,F,ui,page=Build();local tableId='v3_buff_display_tracking_table';local row=ui.widgets[tableId].items[1]
     local ownBuff=Col(ui,tableId,'player_buff');local ownDebuff=Col(ui,tableId,'player_debuff')
     local targetBuff=Col(ui,tableId,'target_buff');local targetDebuff=Col(ui,tableId,'target_debuff')
     assert(ownBuff.getTone(row)=='red');assert(ownBuff.onClick(row));assert(ownBuff.getTone(row)=='green')
-    assert(ownDebuff.onClick(row) and targetBuff.onClick(row) and targetDebuff.onClick(row))
+    local writes=h.io.writes
+    assert(not ownDebuff.onClick(row) and not targetDebuff.onClick(row) and h.io.writes==writes)
+    assert(targetBuff.onClick(row))
     page.selectedManagementRow={id=82,kind='effect'};assert(ownBuff.onClick(row))
-    assert(not F:IsTrackedPlacement(21,'player','buff') and F:IsTrackedPlacement(21,'player','debuff')
-        and F:IsTrackedPlacement(21,'target','buff') and F:IsTrackedPlacement(21,'target','debuff'),'other columns were changed')
+    assert(not F:IsTrackedId(21,nil,'player') and F:IsTrackedPlacement(21,'target','buff'),'other scope was changed')
     local _,_,cold=Boot({disk=h.disk});assert(cold:EnsureStoreLoaded())
-    assert(not cold:IsTrackedPlacement(21,'player','buff') and cold:IsTrackedPlacement(21,'player','debuff'),'reload loses column selection')
+    assert(not cold:IsTrackedId(21,nil,'player') and cold:IsTrackedId(21,nil,'target'),'reload loses scope selection')
 end)
-T('legacy auto cancellation preserves the other three visible selections and classification',function()
+T('legacy auto follows manual classification and cancellation preserves the other scope',function()
     local h,S,F=Boot();assert(F:EnsureStoreLoaded());assert(F:SetTrackedScope(21,'player',true));assert(F:SetTrackedScope(21,'target',true))
-    assert(F:SetClassification(21,'debuff'));assert(F:IsTrackedPlacement(21,'player','buff'))
-    assert(F.Commands:SetTrackedPlacement(21,'player','buff',false))
-    assert(not F:IsTrackedPlacement(21,'player','buff') and F:IsTrackedPlacement(21,'player','debuff'))
-    assert(F:IsTrackedPlacement(21,'target','buff') and F:IsTrackedPlacement(21,'target','debuff'))
+    assert(F:SetClassification(21,'debuff'));assert(not F:IsTrackedPlacement(21,'player','buff'))
+    assert(F.Commands:SetTrackedPlacement(21,'player','debuff',false))
+    assert(not F:IsTrackedId(21,nil,'player'))
+    assert(not F:IsTrackedPlacement(21,'target','buff') and F:IsTrackedPlacement(21,'target','debuff'))
     assert(F:GetClassification()[21]=='debuff','placement changes metadata')
-    local writes=h.io.writes;assert(F.Commands:SetTrackedPlacement(21,'player','buff',false));assert(h.io.writes==writes,'idempotent state writes again')
+    local writes=h.io.writes;assert(F.Commands:SetTrackedPlacement(21,'player','debuff',false));assert(h.io.writes==writes,'idempotent state writes again')
 end)
 T('failed save retains green committed state and cancellation can be retried',function()
     local h,S,F,ui,page=Build();local col=Col(ui,'v3_buff_display_tracking_table','player_buff');local row=ui.widgets.v3_buff_display_tracking_table.items[1]
@@ -121,6 +167,7 @@ T('real compact grid retains table and all columns at 560 and 800 widths through
 end)
 T('real pooled toggle commits once and follows the reused ID and current colour',function()
     local h,S,F,page,widgets,Layout=RealPage()
+    assert(F:SetClassification(21,'buff') and F:SetClassification(82,'buff'))
     assert(F:SetTrackedPlacement(21,'player','buff',true));assert(F:SetTrackedPlacement(82,'player','buff',true))
     assert(widgets.v3_buff_manage_view.spec.set('tracked'));Layout(640,560)
     local view=widgets.v3_buff_display_tracking_table;local slot=assert(view.list.pool[1]);local button=slot.row.cells[5]
@@ -133,7 +180,9 @@ T('real pooled toggle commits once and follows the reused ID and current colour'
     Layout(640,560);assert(button.root.events.OnClick(button.root,'LeftButton')==false,'retired row can act')
 end)
 T('real current-row button changes Native status colour red green red',function()
-    local h,S,F,page,widgets,Layout=RealPage();Layout(640,560)
+    local h,S,F,page,widgets,Layout=RealPage()
+    assert(F:SetClassification(21,'buff') and F:SetClassification(82,'buff'))
+    assert(page:Refresh());Layout(640,560)
     local slot=assert(widgets.v3_buff_display_tracking_table.list.pool[1]);local button=slot.row.cells[5]
     assert(button.root.testStatusTone=='red');assert(button.root.events.OnClick(button.root,'LeftButton'))
     assert(button.root.testStatusTone=='green','tracked colour stayed red')
@@ -142,9 +191,9 @@ end)
 T('compact merge preserves target and category filtering without cache contamination',function()
     local h,S,F=Build()
     F.projections.target={{id=21,key='target:21',name='目标同状态',category='debuff',timeText='5'}};F.revision=F.revision+1
-    local rows=F:GetManagementProjection({view='live',compact=true,scope='target',filter='debuff'})
-    assert(#rows==1 and rows[1].id==21 and rows[1].timeText=='目标 5','merged player representative concealed target debuff')
-    rows=F:GetManagementProjection({view='live',compact=true,scope='player',filter='buff'})
+    local rows=F:GetManagementProjection({view='live',compact=true,scope='target',filter='auto'})
+    assert(#rows==1 and rows[1].id==21 and rows[1].timeText=='目标 5','conflicting category hid target timing')
+    rows=F:GetManagementProjection({view='live',compact=true,scope='player',filter='auto'})
     assert(#rows==1 and rows[1].timeText=='自身 10','target-filtered cache leaked into own filter')
 end)
 T('unchanged library revisions and unrelated cooldown ticks do not rebind the catalog',function()
@@ -169,7 +218,7 @@ T('all tracking labels are readable words including saved automatic placements a
     local h,S,F,ui,page=Build();local row=ui.widgets.v3_buff_display_tracking_table.items[1]
     local own=Col(ui,'v3_buff_display_tracking_table','player_buff');assert(own.getText(row)=='未追踪','untracked row relies on an unsupported symbol')
     assert(F:SetTrackedScope(row.id,'player',true));page:Refresh()
-    assert(own.getText(row)=='追踪' and Col(ui,'v3_buff_display_tracking_table','player_debuff').getText(row)=='追踪','legacy auto is exposed as confusing UI mode')
+    assert(own.getText(row)=='追踪' and Col(ui,'v3_buff_display_tracking_table','player_debuff').getText(row)=='—','known Auto renders an extra selection')
     assert(own.onClick(row));assert(own.getText(row)=='未追踪' and own.getTone(row)=='red')
     assert(F:SetUnifiedCooldownTracked(37172,true));assert(ui.widgets.v3_buff_manage_view.spec.set('cooldowns'))
     local cd=ui.widgets.v3_buff_cooldown_table.items[1];local toggle=Col(ui,'v3_buff_cooldown_table','player_cd')
@@ -185,7 +234,9 @@ T('library is a distinct last tab and whole-group selection commits once despite
     assert(ui.widgets.v3_buff_library_import.onClick());assert(h.io.writes==writes+4,'one group did not use one manifest transaction')
     for _,entry in ipairs(S.Data.StatusTrackingCatalogV3.Packs.recommended.entries)do assert(F:IsTrackedId(entry.id),'search caused partial group import')end
     assert(page.activeTab=='library' and ui.widgets.v3_buff_library_status.text:find('已保存',1,true))
-    local row=lib.items[1];assert(Col(ui,lib.id,'target_buff').getText(row)=='追踪','committed state not visible in library')
+    local row=lib.items[1]
+    local col=row.category=='debuff' and 'target_debuff' or 'target_buff'
+    assert(Col(ui,lib.id,col).getText(row)=='追踪','committed state not visible in library')
 end)
 T('library whole-group failure rolls back and post-commit display errors preserve saved feedback',function()
     local h,S,F,ui,page=Build();assert(page:SwitchTab('library'));local button=ui.widgets.v3_buff_library_import
@@ -198,20 +249,25 @@ T('library whole-group failure rolls back and post-commit display errors preserv
 end)
 T('real library tab exposes readable controls and one Native click commits exactly one group',function()
     local h,S,F,page,widgets,Layout=RealPage();assert(page:SwitchTab('library'));Layout(560,460)
+    -- 选择一条仍为 Auto 的效果，验证先确认类别，再独立改变追踪范围。
+    page.libraryQuery='3842';assert(page:RefreshLibrary());Layout(560,460)
     local button=widgets.v3_buff_library_import;local writes=h.writes
     assert(button.root.events.OnClick(button.root,'LeftButton'));assert(h.writes==writes+4,'group click executed twice')
     Layout(560,460);local slot
     for _,candidate in pairs(widgets.v3_buff_library_table.list.pool)do
-        if candidate.row.visible==true and candidate.row.viewportVisible~=false and h:VisibleRect(candidate.row)then slot=candidate;break end
+        if candidate.row.visible==true and candidate.row.viewportVisible~=false and h:VisibleRect(candidate.row)
+            and candidate.row.item.id==3842 then slot=candidate;break end
     end
     assert(slot,'library contains no visible clickable rows');local toggle=slot.row.cells[5]
-    assert(toggle.root.testStatusTone=='green' and toggle.text=='追踪','actual pooled button has no readable tracking label')
-    local id=slot.row.item.id;local changed,why=toggle.root.events.OnClick(toggle.root,'LeftButton');assert(changed,tostring(why)..' id='..tostring(id)..' enabled='..tostring(toggle.enabled)..' row='..tostring(slot.row.item.key))
-    assert(not F:IsTrackedPlacement(id,'player','buff') and F:IsTrackedPlacement(id,'player','debuff'))
-    Layout(560,460);assert(toggle.text=='未追踪' and toggle.root.testStatusTone=='red')
+    assert(toggle.root.testStatusTone~='green' and toggle.text=='待分类','actual pooled button shows unverified selection')
+    local id=slot.row.item.id;assert(toggle.root.events.OnClick(toggle.root,'LeftButton'))
+    assert(F:IsTrackedPlacement(id,'player','buff') and F:IsTrackedPlacement(id,'target','buff'))
+    Layout(560,460);assert(toggle.text=='追踪' and toggle.root.testStatusTone=='green')
+    assert(toggle.root.events.OnClick(toggle.root,'LeftButton'))
+    assert(not F:IsTrackedId(id,nil,'player') and F:IsTrackedPlacement(id,'target','buff'))
+    local _,_,cold=Boot({disk=h.disk});assert(cold:EnsureStoreLoaded());assert(not cold:IsTrackedId(id,nil,'player'),'library cancellation lost on reload')
     assert(button.root.events.OnClick(button.root,'LeftButton'))
-    assert(not F:IsTrackedPlacement(id,'player','buff') and F:IsTrackedPlacement(id,'player','debuff'),'batch action overwrote the configured single-column choice')
-    local _,_,cold=Boot({disk=h.disk});assert(cold:EnsureStoreLoaded());assert(not cold:IsTrackedPlacement(id,'player','buff'),'library cancellation lost on reload')
+    assert(F:IsTrackedPlacement(id,'player','buff') and not F:IsTrackedPlacement(id,'player','debuff'),'explicit reimport created a second category')
 end)
 local function PrimePopup(S,picker)
     -- 只替代“已打开”的Native现场，关闭/点击/生命周期由真实RSUI执行；不测试坐标求解。
@@ -295,7 +351,7 @@ T('two share buttons export the full setup and one import persists it for anothe
     local h,S,F,ui,page=Build();assert(page:SwitchTab('transfer'))
     local actions=ui.widgets.v3_buff_display_transfer_buttons.children
     assert(#actions==2 and actions[1].text=='导出' and actions[2].text=='导入','sharing requires extra modes or steps')
-    assert(F:SetTrackedPlacement(21,'player','debuff',true));assert(F:SetTrackedPlacement(82,'target','buff',true))
+    assert(F:SetTrackedPlacement(21,'player','buff',true));assert(F:SetTrackedPlacement(82,'target','debuff',true))
     assert(F:SetUnifiedCooldownTracked(37172,true));assert(F.Commands:SetSetting('headShowStacks',false))
     local hud=F:GetHudCalibrationSnapshot();hud.player.components.buffs.x=37;hud.target.components.buffs.x=73
     assert(F:PersistHudCalibrationSnapshot(hud,'test_share'));local writes=h.io.writes
@@ -304,12 +360,12 @@ T('two share buttons export the full setup and one import persists it for anothe
     local other,otherS,otherF,otherUi,otherPage=Build();assert(otherF:SetTrackedPlacement(99,'target','debuff',true))
     assert(otherPage:SwitchTab('transfer'));otherUi.edit.text=text
     assert(otherUi.widgets.v3_buff_display_transfer_import.onClick())
-    assert(otherF:IsTrackedPlacement(21,'player','debuff') and otherF:IsTrackedPlacement(82,'target','buff'),'first import only previews')
+    assert(otherF:IsTrackedPlacement(21,'player','buff') and otherF:IsTrackedPlacement(82,'target','debuff'),'first import only previews')
     assert(otherF:IsTrackedPlacement(99,'target','debuff'),'simple import erased an unrelated existing selection')
     assert(otherF:IsUnifiedCooldownTracked(37172) and otherF:GetSettingsProjection().headShowStacks==false,'shared CD or display policy lost')
     local copied=otherF:GetHudCalibrationSnapshot();assert(copied.player.components.buffs.x==37 and copied.target.components.buffs.x==73,'dual HUD layout lost')
     local _,_,cold=Boot({disk=other.disk});assert(cold:EnsureStoreLoaded())
-    assert(cold:IsTrackedPlacement(21,'player','debuff') and cold:GetHudCalibrationSnapshot().target.components.buffs.x==73,'import was not durable')
+    assert(cold:IsTrackedChannel(21,'player','buff') and cold:GetHudCalibrationSnapshot().target.components.buffs.x==73,'import was not durable')
 end)
 T('simple import rejects invalid text and reports failed persistence without changing selections',function()
     local h,S,F,ui,page=Build();assert(F:SetTrackedPlacement(99,'target','debuff',true));assert(page:SwitchTab('transfer'))
@@ -327,10 +383,57 @@ T('export refuses a rewritten or truncated editor instead of reporting a usable 
     assert(ui.widgets.v3_buff_display_transfer_export.onClick()==false,'truncated text was advertised as a share')
     assert(not ui.widgets.v3_buff_display_transfer_status.text:find('已导出',1,true) and h.io.writes==writes,'export mutates configuration or reports false success')
 end)
+T('long share fits a truncating editor and imports only after all verified parts arrive',function()
+    local h,S,F,ui,page=Build();assert(page:SwitchTab('transfer'))
+    for id=12001,12200 do F.State.settings.tracked.target.auto[#F.State.settings.tracked.target.auto+1]=id end
+    F:InvalidateSettingsCache()
+    local hud=F:GetHudCalibrationSnapshot();hud.target.components.buffs.x=37
+    assert(F:PersistHudCalibrationSnapshot(hud,'test_share_pages'))
+    local writes=h.io.writes
+    ui.edit.SetText=function(self,value) self.text=value:sub(1,1700);return true end
+    assert(ui.widgets.v3_buff_display_transfer_export.onClick(),'large export failed at the Native editor boundary')
+    local parts={ui.edit.text}
+    local nextBtn=ui.widgets.v3_buff_display_transfer_next
+    while nextBtn.enabled do
+        assert(#parts<30 and nextBtn.onClick())
+        parts[#parts+1]=ui.edit.text
+    end
+    assert(#parts>1 and h.io.writes==writes)
+    local other,_,received,otherUi,otherPage=Build();assert(otherPage:SwitchTab('transfer'))
+    local import=otherUi.widgets.v3_buff_display_transfer_import
+    local before=other.io.writes
+    otherUi.edit.text=parts[#parts];assert(import.onClick());assert(import.onClick())
+    assert(other.io.writes==before and not received:IsTrackedId(12001))
+    otherUi.edit.text=parts[1]:sub(1,-2);assert(import.onClick()==false and other.io.writes==before)
+    for i=2,#parts-1 do
+        otherUi.edit.text=parts[i];assert(import.onClick())
+        assert(other.io.writes==before)
+    end
+    local header, data, footer=parts[1]:match("^(.-;DATA_CHECK=)%x+;DATA=(.*)(;RS%-STATUS%-PAGE%-END)$")
+    data="!"..data:sub(2)
+    otherUi.edit.text=header..S.ReportCopyTransport:CopyChecksum(data)..";DATA="..data..footer
+    assert(import.onClick()==false and other.io.writes==before,'valid part digest bypassed full message checksum')
+    otherUi.edit.text=parts[1];assert(import.onClick(),'bad final part blocked a corrected retry')
+    assert(received:IsTrackedChannel(12001,'target','auto') and received:IsTrackedChannel(12200,'target','auto'))
+    assert(not received:IsTrackedPlacement(12001,'target','buff') and not received:IsTrackedPlacement(12200,'target','debuff'))
+    assert(received:GetHudCalibrationSnapshot().target.components.buffs.x==37 and other.io.writes>before)
+end)
+T('export retries smaller pages when the editor rejects without writing a prefix',function()
+    local h,S,F,ui,page=Build();assert(page:SwitchTab('transfer'))
+    local attempts=0
+    ui.edit.SetText=function(self,value)
+        attempts=attempts+1
+        if #value>580 then return false end
+        self.text=value
+        return true
+    end
+    assert(ui.widgets.v3_buff_display_transfer_export.onClick())
+    assert(attempts==4 and ui.edit.text:match("^RS%-STATUS%-PAGE%-1;"))
+end)
 local function SeedAllTracking(F)
     for _,scope in ipairs({'player','target'})do
         assert(F:SetTrackedScope(21,scope,true)) -- 旧 auto 选择也必须清除。
-        assert(F:SetTrackedPlacement(82,scope,'buff',true))
+        assert(F:SetTrackedPlacement(123,scope,'buff',true))
         assert(F:SetTrackedPlacement(99,scope,'debuff',true))
     end
     assert(F:SetTrackedCooldownId(37172,'skill',true));assert(F:SetTrackedCooldownId(10001,'mate',true))
@@ -393,7 +496,7 @@ T('clear confirmation expires and is cancelled by navigation source changes or a
     assert(page:SwitchTab('visibility'));assert(page:SwitchTab('track'));assert(clear.text=='全部取消追踪')
     assert(clear.onClick());assert(ui.widgets.v3_buff_manage_view.spec.set('tracked'));assert(clear.text=='全部取消追踪')
     assert(clear.onClick());page:OnDeactivated();assert(clear.text=='全部取消追踪' and h.io.writes==writes)
-    assert(clear.onClick());assert(Col(ui,'v3_buff_display_tracking_table','player_buff').onClick({id=82,kind='effect'}))
+    assert(clear.onClick());assert(Col(ui,'v3_buff_display_tracking_table','player_debuff').onClick({id=82,kind='effect'}))
     assert(clear.text=='全部取消追踪' and F:IsTrackedId(21,'auto','player'),'unrelated edit retained an armed clear')
 end)
 T('clear UI reports persistence failure and requires fresh confirmation to retry',function()

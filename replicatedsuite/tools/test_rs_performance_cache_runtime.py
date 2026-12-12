@@ -50,8 +50,14 @@ function UI:TryInteractionCall() return true end
 function UI:TrySetUILayer() return true end
 function node() return {Show=function(self,v) cost.writes=cost.writes+1;self.visible=v end} end
 function P:GetOverlaySlot(row) return self.panels[row.panel],row.memberIndex end
+P.metrics={}
+function P:LayoutAll() end
+Feature={}
+function Feature:GetRaidOverlayProjection()
+ return {rows=P.displayRows,rosterCount=#P.displayRows},{members=P.displayRows}
+end
 for _,id in ipairs({'A','B'}) do
- local p={window=node(),calibrationBg=node(),title=node(),borders={node(),node(),node(),node()},ranks={},calibrationLabels={},slots={}}
+ local p={id=id,window=node(),calibrationBg=node(),title=node(),borders={node(),node(),node(),node()},ranks={},calibrationLabels={},slots={}}
  P.panels[id]=p;P.activePanels[id]=true
  for i=1,50 do
   p.ranks[i]=node();p.calibrationLabels[i]=node();p.slots[i]=node()
@@ -65,8 +71,11 @@ class PerformanceCacheTests(unittest.TestCase):
     def overlay(self):
         lua = LuaRuntime(unpack_returned_tuples=True)
         lua.execute(OVERLAY_HOST)
-        lua.execute(section("ui/rs_ui_framework.lua", "function UI:SetVisible(", "-- Transactional visibility facade."))
-        lua.execute(section("presentation/v3/widgets/rs_v3_healer_raid_overlay.lua", "function P:RefreshHighlights(", "function P:AnimateTick("))
+        lua.execute(section("ui/rs_ui_framework.lua", "function UI:SetVisible(", "local function ApplyColor("))
+        overlay = "presentation/v3/widgets/rs_v3_healer_raid_overlay.lua"
+        lua.execute(section(overlay, "local function LayoutRevision(", "function P:MakePanel(")
+                    + section(overlay, "function P:RefreshProjection(", "function P:AnimateTick("))
+        lua.execute("assert(P:RefreshProjection())")
         return lua
 
     def test_overlay_unchanged_slots_and_ranks_have_zero_visibility_writes(self):
@@ -76,7 +85,7 @@ class PerformanceCacheTests(unittest.TestCase):
     def test_overlay_removed_members_calibration_and_locate_keep_final_visibility(self):
         lua = self.overlay()
         lua.execute("""
-        assert(P:RefreshHighlights());table.remove(P.displayRows,1);assert(P:RefreshHighlights())
+        assert(P:RefreshHighlights());table.remove(P.displayRows,1);assert(P:RefreshProjection())
         assert(not P.panels.A.slots[1].visible and not P.panels.A.ranks[1].visible)
         settings.calibration=true;assert(P:RefreshHighlights());assert(P.panels.A.slots[1].visible and not P.panels.A.ranks[2].visible)
         settings.calibration=false;P.selfSlot={id='A',index=1};P.locateUntil=20
@@ -222,11 +231,11 @@ class PerformanceCacheTests(unittest.TestCase):
         lua = LuaRuntime()
         lua.execute(COPY + """
         native={recipe=0,bag=0};heldCount=2;price=nil;failMaterial=false
-        X2Bag={Capacity=function() return 1 end,GetBagItemInfo=function() native.bag=native.bag+1;return {itemType=20,count=heldCount} end}
+        X2Bag={Capacity=function() return 1 end,GetBagItemInfo=function() native.bag=native.bag+1;return {itemType=20,grade=1,count=heldCount} end}
         X2Craft={GetCraftBaseInfo=function() native.recipe=native.recipe+1;return {name='recipe'} end,
          GetCraftProductInfo=function() native.recipe=native.recipe+1;return {{itemType=10,count=1}} end,
-         GetCraftMaterialInfo=function(_,id,doodad) native.recipe=native.recipe+1;if failMaterial then error('unavailable') end;return {{itemType=20,count=5+doodad}} end}
-        ReplicatedSuite={Generation=1,Persistence={},SharedBounds={BagScanLimit=32},Features={},Services={PriceQuoteQueueV3={GetPriceByItemType=function() return price end}}}
+         GetCraftMaterialInfo=function(_,id,doodad) native.recipe=native.recipe+1;if failMaterial then error('unavailable') end;return {{itemType=20,grade=1,count=5+doodad}} end}
+        ReplicatedSuite={Generation=1,Persistence={},SharedBounds={BagScanLimit=32},Features={},Services={PriceQuoteQueueV3={GetPriceByItemType=function(_,id,grade) assert(id==20 and grade==1);return price end}}}
         local S=ReplicatedSuite
         S.FeatureSliceFactory={Copy=Copy,Number=function(v) return tonumber(v) end,Text=function(v,f) return v==nil and (f or '') or tostring(v) end,
          Scalar=function(v,k) if type(v)=='table' then return v[k] end;return v end,
@@ -331,7 +340,7 @@ class FeatureRegressionTests(unittest.TestCase):
         function a:GetMetricProjection()calls=calls+1;return {dataRevision=metric.state.revision,statsAvailable=true,rows={{key='x',name='x',kills=2}}}end
         function d:GetProjection()return {sides={friendly={rows={}},enemy={rows={}},unknown={rows={}}}}end
         """)
-        lua.execute(section("features/combat/dps/rs_dps_feature.lua", "function F:GetCombatOverview()", "function F:GetHealth()"))
+        lua.execute(section("features/combat/dps/rs_dps_feature.lua", "function F:GetCombatOverview(", "function F:GetHealth()"))
         lua.execute("""
         local first=F:GetCombatOverview();for i=1,60 do assert(F:GetCombatOverview()==first)end;assert(calls==1)
         metric.state.revision=2;F:GetCombatOverview();assert(calls==2)

@@ -13,6 +13,7 @@ local M = {
     cache = {},
     order = {},
     orderHead = 1,
+    orderTail = 1,
     serial = 0,
     cacheCount = 0,
     cacheMax = 512,
@@ -71,39 +72,29 @@ local function StaticSkill(id)
     return nil
 end
 function M:_EvictIfNeeded()
-    while self.cacheCount >= self.cacheMax do
-        local entry = self.order[self.orderHead]
+    -- 与 BuffMetadata 一样用固定槽 FIFO；删队首后依赖 # 会覆盖尚未淘汰的队列项，令缓存失去上限。
+    if self.cacheCount >= self.cacheMax then
+        local key = self.order[self.orderHead]
         self.order[self.orderHead] = nil
-        self.orderHead = self.orderHead + 1
-        if type(entry) == "table" then
-            local cached = self.cache[entry.key]
-            if type(cached) == "table" and cached.__cacheSerial == entry.serial then
-                self.cache[entry.key] = nil
-                self.cacheCount = math.max(0, self.cacheCount - 1)
-                self.evictions = self.evictions + 1
-                break
-            end
-        elseif self.orderHead > #self.order + 1 then
-            break
+        self.orderHead = self.orderHead % self.cacheMax + 1
+        if key ~= nil and self.cache[key] ~= nil then
+            self.cache[key] = nil
+            self.cacheCount = self.cacheCount - 1
+            self.evictions = self.evictions + 1
         end
-    end
-    if self.orderHead > 256 and self.orderHead > (#self.order / 2) then
-        local compact = {}
-        for index = self.orderHead, #self.order do
-            local entry = self.order[index]
-            if entry ~= nil then compact[#compact + 1] = entry end
-        end
-        self.order, self.orderHead = compact, 1
     end
 end
 function M:_Store(id, row)
     local key = tostring(id)
-    self:_EvictIfNeeded()
+    if self.cache[key] == nil then
+        self:_EvictIfNeeded()
+        self.order[self.orderTail] = key
+        self.orderTail = self.orderTail % self.cacheMax + 1
+        self.cacheCount = self.cacheCount + 1
+    end
     self.serial = self.serial + 1
     row.__cacheSerial = self.serial
     self.cache[key] = row
-    self.cacheCount = self.cacheCount + 1
-    self.order[#self.order + 1] = { key = key, serial = self.serial }
     return row
 end
 -- X2Skill ID=35 的来源见 native/rs_native_contract.lua。导入失败仍用 catalog/fallback，不阻断 HUD 或页面。

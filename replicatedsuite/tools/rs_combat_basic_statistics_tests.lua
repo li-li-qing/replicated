@@ -171,4 +171,24 @@ relation.GetUnit,relation.GetRelationAt,relation.RecordCombatFact=originalGetUni
 assert(D:Disable('pending_overview_test'))
 assert(D.Commands:ClearOverview('pending_cleanup'));assert(#D:GetCombatOverview().rows==0,'clear must remove pending overview rows')
 print('PASS pending overview / 7520 damage / pending taken / reclassification conservation / self and all scopes')
+-- 真实关系租约：只看本人战绩时不订全团；多人消费者、类别切换及存档回滚都不能丢失类型证据。
+local rosterStarts=0
+S.Services.TeamRosterV3={AcquireConsumer=function() rosterStarts=rosterStarts+1;return true end,ReleaseConsumer=function()return true end}
+dofile('services/rs_combat_relation_v3.lua')
+local relation=S.Services.CombatRelationV3
+assert(F.Commands:SetCollectionScope('self'))
+assert(D.Commands:SetTrackingEnabled('damage',false));assert(D.Commands:SetTrackingEnabled('healing',false))
+assert(D:Enable('self_kills') and rosterStarts==0 and relation.consumerCount==1 and not relation.rosterHeld)
+assert(relation:ApplyKind('Enemy','PLAYER'))
+assert(relation:AcquireConsumer('other') and relation.rosterHeld and rosterStarts==1)
+assert(relation:ReleaseConsumer('other') and not relation.rosterHeld and relation:GetUnit('Enemy').kind=='PLAYER')
+assert(D.Commands:SetTrackingEnabled('healing',true) and relation.rosterHeld and rosterStarts==2)
+P.fail=true
+assert(not D.Commands:SetTrackingEnabled('healing',false) and relation.rosterHeld and D:IsTrackingCategoryEnabled('heal'))
+P.fail=false
+assert(D.Commands:SetTrackingEnabled('healing',false) and not relation.rosterHeld)
+assert(F.Commands:SetCollectionScope('all') and relation.rosterHeld)
+assert(F.Commands:SetCollectionScope('self') and not relation.rosterHeld)
+assert(D:Disable() and relation.consumerCount==0)
+print('PASS kill-only roster demand, shared type evidence, live settings and save rollback')
 print('PASS five basic statistics / retired NPC kills with PVE damage preserved / suspended advanced metrics / no assist ledger / self crowd filter / history compatibility / lease rollback')

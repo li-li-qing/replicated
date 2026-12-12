@@ -14,6 +14,7 @@ local Feature = S.Features and S.Features.BuffDisplay or nil
 if type(RSUI) ~= "table" or type(D) ~= "table" or type(PageHost) ~= "table" or type(WidgetHost) ~= "table" or type(Feature) ~= "table" then return end
 
 local ROUTE = "combat.buff_display"
+local transferDiagnostics = { stage = "idle" }
 -- 显示内容只调现有 Store Commands；UI 不直接写 Store 或访问 Native。
 local TAB_KEYS = { "track", "visibility", "transfer", "library" }
 local function MatchRow(row, query)
@@ -29,8 +30,9 @@ local function ReadNativeText(widget)
     if widget ~= nil and type(widget.GetText) == "function" then
         local ok, text = pcall(widget.GetText, widget)
         if ok and type(text) == "string" then return text end
+        return "", ok and type(text) or "read_error"
     end
-    return ""
+    return "", "read_unavailable"
 end
 
 local function WriteNativeText(widget, text)
@@ -294,27 +296,33 @@ local function BuildPage(parent, route)
                 getText=function(row)local text=row and row.timeText;return (not text or text=="" or text=="--") and "无时间" or text:gsub(" / ","\n") end},
         }
     end
-    local effectColumns=BaseColumns()
+    local effectColumns, channelById=BaseColumns(), {}
+    local function PlacementState(row, channel)
+        if not IsEffectRow(row) then return "unavailable" end
+        return Feature:GetTrackedPlacementState(row.id,channel.scope,channel.category,row.retainedCategory)
+    end
+    local placementLabels={tracked="追踪",untracked="未追踪",pending="待分类",unavailable="—"}
+    local placementTones={tracked="green",untracked="red"}
     for _,definition in ipairs(channelDefs) do
         local d=definition
+        channelById[d.id]=d
         effectColumns[#effectColumns+1]={id=d.id,title=d.title,cellType="button",size="fixed",width=60,minWidth=56,sortable=false,resizable=false,
-            getText=function(row)
-                if not IsEffectRow(row) then return "—" end
-                -- RU 字体未必含勾/圈字形；直接用文字表达选择，旧 Auto 保留数据语义。
-                return Feature:IsTrackedPlacement(row.id,d.scope,d.category) and "追踪" or "未追踪"
-            end,
-            getTone=function(row)return IsEffectRow(row) and Feature:IsTrackedPlacement(row.id,d.scope,d.category) and "green" or "red" end,
+            getText=function(row) return placementLabels[PlacementState(row,d)] end,
+            getTone=function(row) return placementTones[PlacementState(row,d)] end,
             onClick=function(row)
-                if not IsEffectRow(row) then return false,"请使用技能 CD 列" end
+                local state=PlacementState(row,d)
+                if state=="unavailable" then return false,"此类别不可选" end
                 return RunTrackingCommand(row.id,"已保存："..tostring(row.name or row.id).." · "..d.title,function()
-                    return Feature.Commands:SetTrackedPlacement(row.id,d.scope,d.category,not Feature:IsTrackedPlacement(row.id,d.scope,d.category))
+                    return Feature.Commands:SetTrackedPlacement(row.id,d.scope,d.category,state~="tracked",row.retainedCategory)
                 end)
             end}
     end
     local function BindEffectRow(row,item)
         if IsEffectRow(item) then Feature:QueueManagementMetadata(item.id) end
         for index,column in ipairs(row.columns or {}) do
-            if column.cellType=="button" and row.cells[index] and type(row.cells[index].SetEnabled)=="function" then row.cells[index]:SetEnabled(IsEffectRow(item)) end
+            local channel=channelById[column.id]
+            local cell=row.cells[index]
+            if channel and cell and type(cell.SetEnabled)=="function" then cell:SetEnabled(PlacementState(item,channel)~="unavailable") end
         end
     end
     local panel=RSUI:Border({id="v3_buff_display_tracking_panel",parent=tabTrack,padding=3,variant="card",slot={size="fill",fill=1,hAlign="fill",vAlign="fill"}})
@@ -629,6 +637,17 @@ local function BuildPage(parent, route)
     local transferStatus=RSUI:Text({id="v3_buff_display_transfer_status",parent=tabTransfer,
         text="导入会加入分享的追踪，并应用其中的显示设置与 HUD 布局。",fontSize=9,tone="muted",overflow="wrap",maxLines=3,
         slot={size="auto",minHeight=32,hAlign="fill"}})
+    local transferPager = RSUI:HorizontalBox({ id="v3_buff_display_transfer_pager", parent=tabTransfer, visible=false,
+        gap=6, slot={size="fixed",height=28,hAlign="fill"} })
+    local transferPrevious = RSUI:Button({ id="v3_buff_display_transfer_previous", parent=transferPager, text="上一段",
+        compact=true, slot={size="fixed",width=76} })
+    local transferPart = RSUI:Text({ id="v3_buff_display_transfer_part", parent=transferPager, text="", fontSize=10,
+        slot={size="fill",fill=1} })
+    local transferNext = RSUI:Button({ id="v3_buff_display_transfer_next", parent=transferPager, text="下一段",
+        compact=true, slot={size="fixed",width=76} })
+    local exportPages, exportIndex, pendingImport
+    transferPrevious:SetEnabled(false)
+    transferNext:SetEnabled(false)
     local transferEditHost = RSUI:Border({ id = "v3_buff_display_transfer_edit_host", parent = tabTransfer, padding = 0, variant = "card", minHeight=120,
         slot = { size = "fill",fill=1,minHeight=120,hAlign="fill",vAlign="fill" } })
     local transferEditAvailable = false
@@ -638,12 +657,13 @@ local function BuildPage(parent, route)
         transferEditAvailable = transferEdit ~= nil
         if transferEditAvailable == true then
             local activationOk, activationErr = S.UI:BindDeferredInputActivation(transferEdit, transferEditHost.owner,
-                "v3_buff_display_transfer_edit")
+                "v3_buff_display_transfer_edit", { preserveFocusedSelection=true })
             if activationOk ~= true then
                 if type(S.UI.RetireInputWidget) == "function" then
                     pcall(function() S.UI:RetireInputWidget(transferEdit, transferEditHost.owner, "multiline_activation_unavailable") end)
                 end
                 if type(S.UI.SetVisible) == "function" then pcall(function() S.UI:SetVisible(transferEdit, false, transferEditHost.owner) end) end
+                transferEdit = nil
                 transferEditAvailable = false
                 if S.DiagnosticsManager ~= nil and type(S.DiagnosticsManager.WarningRateLimited) == "function" then
                     S.DiagnosticsManager:WarningRateLimited("buff_display_v3", "BUFF_MULTILINE_INPUT_ACTIVATION_UNAVAILABLE", 5000,
@@ -654,6 +674,7 @@ local function BuildPage(parent, route)
         end
     end
     if transferEditAvailable~=true then
+        transferDiagnostics = { stage = "editor_unavailable" }
         root.transferFeedback="当前客户端文本框不可用，暂时无法导入或导出。"
         transferStatus:SetText(root.transferFeedback);exportBtn:SetEnabled(false);importTextBtn:SetEnabled(false)
     end
@@ -784,7 +805,13 @@ local function BuildPage(parent, route)
         if type(Feature.SetCooldownManagementActive)=="function" then Feature:SetCooldownManagementActive(value=="track" and self.managementView=="cooldowns") end
         switcher:SetActiveIndex(index)
         if tabSelector and type(tabSelector.Render)=="function" then tabSelector:Render() end
-        if transferEdit ~= nil and type(transferEdit.Show) == "function" then transferEdit:Show(value == "transfer") end
+        if value ~= "transfer" then pendingImport = nil end
+        if transferEdit ~= nil and type(transferEdit.Show) == "function" then
+            if value ~= "transfer" and type(S.UI.DeactivateInputWidget) == "function" then
+                S.UI:DeactivateInputWidget(transferEdit,transferEditHost.owner,"status_transfer_hidden")
+            end
+            transferEdit:Show(value == "transfer")
+        end
         if value=="library" then self:RefreshLibrary()
         elseif value=="track" then self:Refresh()
         elseif value=="visibility" then self:RefreshDisplayControls()
@@ -852,19 +879,88 @@ local function BuildPage(parent, route)
     local function TransferFeedback(message)
         root.transferFeedback=tostring(message);return transferStatus:SetText(root.transferFeedback)
     end
+    local function WriteTransferText(text)
+        local written, err = WriteNativeText(transferEdit, text)
+        local expected = text:gsub("\r\n","\n")
+        local actual, readError = ReadNativeText(transferEdit)
+        actual = actual:gsub("\r\n","\n")
+        transferDiagnostics.expectedBytes, transferDiagnostics.actualBytes = #expected, #actual
+        transferDiagnostics.stage = not written and "write_failed" or (readError and "read_failed"
+            or (actual == expected and "verified" or "readback_mismatch"))
+        if written and actual == expected then return true end
+        local prefix = #actual > 0 and #actual < #expected and expected:sub(1,#actual) == actual
+        return false, err or ("文本框回读不一致（预期 "..#expected.." 字节，实际 "..#actual.." 字节）"), prefix and #actual or nil
+    end
+    local function UpdateTransferPager()
+        local count = exportPages and exportPages.parts or 0
+        transferPager:SetVisible(count > 1)
+        transferPrevious:SetEnabled(count > 1 and exportIndex > 1)
+        transferNext:SetEnabled(count > 1 and exportIndex < count)
+        if count > 1 then transferPart:SetText("第 "..exportIndex.." / "..count.." 段") end
+    end
+    local function ShowTransferPart(index)
+        if not exportPages then return false,"请先导出配置" end
+        local text, err = Feature.Commands:GetTransferPage(exportPages,index)
+        if not text then return false,err end
+        local ok, readErr = WriteTransferText(text)
+        if not ok then
+            WriteNativeText(transferEdit,"")
+            TransferFeedback("本段显示失败："..readErr.."。可再次点同一翻页按钮重试。")
+            return false, readErr
+        end
+        exportIndex = index
+        transferDiagnostics.partIndex = index
+        UpdateTransferPager()
+        TransferFeedback("全选复制当前段。接收方使用新版逐段粘贴并点“导入”，集齐后保存。")
+        return true
+    end
+    transferPrevious.onClick = function() return ShowTransferPart((exportIndex or 1) - 1) end
+    transferNext.onClick = function() return ShowTransferPart((exportIndex or 1) + 1) end
     exportBtn.onClick=function()
         if transferEditAvailable~=true then TransferFeedback("导出失败：文本框不可用。");return false,"文本框不可用"end
+        transferDiagnostics = { stage = "serialize" }
         local called,text=pcall(function()return Feature.Commands:SerializeExport(Feature.Commands:ExportAll())end)
-        if not called or type(text)~="string" or text=="" then TransferFeedback("导出失败："..tostring(text or "配置文本不可用"));return false,text end
-        if #text>65535 then TransferFeedback("导出失败：配置超过文本框容量，请减少追踪数量后重试。");return false,"文本超出容量"end
-        local written,err=WriteNativeText(transferEdit,text)
-        -- 客户端可将LF转换成CRLF；除此之外的截断/改写不能当作可分享的完整配置。
-        if written~=true or ReadNativeText(transferEdit):gsub("\r\n","\n")~=text:gsub("\r\n","\n") then
-            WriteNativeText(transferEdit,"");TransferFeedback("导出失败：文本框拒绝写入或改写了内容，请勿分享不完整文本。")
-            return false,err or "文本框内容不完整"
+        if not called or type(text)~="string" or text=="" then
+            transferDiagnostics.stage="serialize_failed"
+            TransferFeedback("导出失败："..tostring(text or "配置文本不可用"));return false,text
         end
-        TransferFeedback("已导出。点击下方文本框，全选复制后即可发给其他人。")
-        return true
+        if #text>65535 then
+            transferDiagnostics.stage="share_limit"
+            transferDiagnostics.expectedBytes=#text
+            TransferFeedback("导出失败：配置超过分享格式容量。");return false,"文本超出容量"
+        end
+        if type(RSUI.FlushLayoutQueue) == "function" then RSUI:FlushLayoutQueue(32) end
+        exportPages, exportIndex = nil, nil
+        UpdateTransferPager()
+        local written, err, prefix = WriteTransferText(text)
+        if written then
+            TransferFeedback("已导出。点击下方文本框，全选复制后即可发送。")
+            return true
+        end
+        transferDiagnostics.fullExpectedBytes = transferDiagnostics.expectedBytes
+        transferDiagnostics.fullActualBytes = transferDiagnostics.actualBytes
+        local capacity = prefix and math.max(512, math.min(8192, math.floor(prefix * 0.8))) or 2048
+        -- 只在第一段交付前改变分段边界。翻页复用同一份配置快照。
+        for _ = 1, 4 do
+            local pages = Feature.Commands:BuildTransferPages(text,capacity)
+            if not pages then break end
+            local first = Feature.Commands:GetTransferPage(pages,1)
+            if not first then break end
+            written, err, prefix = WriteTransferText(first)
+            if written then
+                exportPages, exportIndex = pages, 1
+                transferDiagnostics.partIndex,transferDiagnostics.partCount = 1,pages.parts
+                UpdateTransferPager()
+                TransferFeedback("已导出。全选复制当前段，接收方使用新版逐段粘贴并点“导入”。")
+                return true
+            end
+            if capacity == 512 then break end
+            local smaller = prefix and math.floor(prefix * 0.8) or math.floor(capacity * 0.5)
+            capacity = math.max(512,math.min(capacity - 1,smaller))
+        end
+        WriteNativeText(transferEdit,"")
+        TransferFeedback("导出失败："..err.."。请勿分享残缺文本。")
+        return false,err
     end
     -- 导入先做严格解析和容量检查，再走原子保存。固定 merge 保留其它追踪，
     -- 显示策略和双 HUD 布局仍由 ImportAll 应用。
@@ -872,6 +968,16 @@ local function BuildPage(parent, route)
         if transferEditAvailable~=true then TransferFeedback("导入失败：文本框不可用。");return false,"文本框不可用"end
         local text=ReadNativeText(transferEdit)
         if text:match("^%s*$") then TransferFeedback("请先粘贴其他人分享的配置，再点击导入。");return false,"导入文本为空"end
+        if text:match("^%s*RS%-STATUS%-PAGE%-") then
+            local session, err, complete = Feature.Commands:ReceiveTransferPage(text:match("^%s*(.-)%s*$"),pendingImport)
+            if not session then TransferFeedback("导入失败："..err);return false,err end
+            pendingImport = session
+            if not complete then
+                TransferFeedback("已接收 "..session.received.." / "..session.total.." 段。请粘贴剩余分段。")
+                return true
+            end
+            text = complete
+        end
         local parsedOk,parsed=pcall(function()return Feature.Commands:ParseImportText(text)end)
         if not parsedOk or type(parsed)~="table" or type(parsed.errors)~="table" then
             TransferFeedback("导入失败："..tostring(parsed or "配置解析失败"));return false,parsed
@@ -880,6 +986,7 @@ local function BuildPage(parent, route)
         local called,ok,err=pcall(function()return Feature.Commands:ImportAll(parsed.data,"merge")end)
         if not called then err=ok;ok=false end
         if ok~=true then TransferFeedback("导入失败："..tostring(err or "未知错误"));return false,err end
+        pendingImport = nil
         local refreshed,refreshErr=pcall(function()return root:Refresh()end)
         TransferFeedback(refreshed and "导入成功。追踪、显示设置与 HUD 布局已保存。"
             or ("配置已导入并保存，页面刷新失败："..tostring(refreshErr)))
@@ -903,6 +1010,10 @@ local function BuildPage(parent, route)
     end
     function root:OnDeactivated()
         self:ResetClearTrackingConfirmation()
+        pendingImport = nil
+        if transferEdit and type(S.UI.DeactivateInputWidget) == "function" then
+            S.UI:DeactivateInputWidget(transferEdit,transferEditHost.owner,"status_transfer_deactivated")
+        end
         if RSUI.PopupCoordinator and type(RSUI.PopupCoordinator.CloseAll)=="function" then RSUI.PopupCoordinator:CloseAll()end
         Feature:SetManagementPageActive(false)
         if type(Feature.SetCooldownManagementActive)=="function" then Feature:SetCooldownManagementActive(false) end
@@ -921,6 +1032,11 @@ end
 Feature.HudLayoutPageMeasureContractVersion = 1
 Feature.HudVisibilityPageContractVersion = 1
 Feature.TargetAliasPageContractVersion = 2 -- 主页面不再单独编辑别名，入口统一收敛到目标 HUD 校准器。
+
+local hub = S.ModuleDiagnosticsHub
+if hub and type(hub.RegisterProvider) == "function" then
+    hub:RegisterProvider("combat_buff_display","transfer_text",function() return transferDiagnostics end)
+end
 
 local ok, err = PageHost:RegisterFactory(ROUTE, BuildPage)
 if ok ~= true then error(err) end

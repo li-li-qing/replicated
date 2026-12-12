@@ -114,12 +114,23 @@ function M:HasCached(id,requireIcon)
 end
 
 -- Peek 只读缓存，不读取 Native，也不缓存未命中；扫描路径据此决定是否值得读取较昂贵 tooltip 行。
-function M:GetCached(id)
+local function ReadPositiveCache(self, id)
     local cached = self.cache[tostring(id)]
     if cached == nil then return nil end
     if cached == false then return nil end
     self.hits = self.hits + 1
-    return { name = cached.name, iconPath = cached.iconPath }
+    return cached
+end
+
+local function GetCached(self, id)
+    local cached = ReadPositiveCache(self, id)
+    return cached and { name = cached.name, iconPath = cached.iconPath } or nil
+end
+M.GetCached = GetCached
+
+function M:HasPositiveCached(id)
+    if self.GetCached ~= GetCached then return self:GetCached(id) ~= nil end
+    return ReadPositiveCache(self, id) ~= nil
 end
 
 -- Remember 接收服务外得到的有效解析（如 UnitBuffTooltip 行名）；可升级此前 false 未命中，不能覆盖不同有效项。
@@ -145,15 +156,15 @@ function M:Remember(id, name, iconPath)
     self:_Store(key,{name=cleanName,iconPath=cleanIcon});return true
 end
 
-function M:GetInfo(id, requireIcon)
+local function ReadInfo(self, id, requireIcon)
     local numeric = NormalizeId(id)
-    if numeric == nil then return nil end
+    if numeric == nil then return false end
     local key = tostring(numeric)
     local cached = self.cache[key]
     if cached ~= nil and self:HasCached(numeric,requireIcon) then
         self.hits = self.hits + 1
-        if cached == false then return nil end
-        return { name = cached.name, iconPath = cached.iconPath }
+        if cached == false then return false end
+        return true, cached.name, cached.iconPath
     end
     self.misses = self.misses + 1
     -- 用户浏览图标时允许对“已知名称/无图标”做一次最多三个level的补全；
@@ -167,7 +178,7 @@ function M:GetInfo(id, requireIcon)
         self:_Store(key,pending)
         self.nativeFailures = self.nativeFailures + 1
         self:_RecordProbe({id=numeric,reason="capability_unavailable",detail=tostring(gateReason or "blocked")},false)
-        return best and {name=best.name,iconPath=best.iconPath} or nil
+        return best ~= nil, best and best.name, best and best.iconPath
     end
     local sample
 
@@ -192,13 +203,26 @@ function M:GetInfo(id, requireIcon)
             if requireIcon~=true or best.iconPath~="" then
                 best.__iconProbeComplete=best.iconPath~="";self:_Store(key,best)
                 sample.reason=best.iconPath~="" and "resolved" or "name_only";self:_RecordProbe(sample,best.iconPath~="")
-                return {name=best.name,iconPath=best.iconPath}
+                return true, best.name, best.iconPath
             end
         end
     end
     sample=sample or {id=numeric};sample.reason="icon_not_returned";self:_RecordProbe(sample,false)
-    if best then best.__iconProbeComplete=true;self:_Store(key,best);return {name=best.name,iconPath=best.iconPath} end
-    self:_Store(key,false);return nil
+    if best then best.__iconProbeComplete=true;self:_Store(key,best);return true,best.name,best.iconPath end
+    self:_Store(key,false);return false
+end
+
+local function GetInfo(self, id, requireIcon)
+    local found, name, iconPath = ReadInfo(self, id, requireIcon)
+    if not found then return nil end
+    return { name = name, iconPath = iconPath }
+end
+M.GetInfo = GetInfo
+
+-- Aura 只消费标量。nil 表示需遵循替换的方法，false 表示本服务未找到元数据。
+function M:GetInfoValues(id, requireIcon)
+    if self.GetInfo ~= GetInfo then return nil end
+    return ReadInfo(self, id, requireIcon)
 end
 
 function M:GetHealth()

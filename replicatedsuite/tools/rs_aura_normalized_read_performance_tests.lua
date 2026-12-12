@@ -213,6 +213,151 @@ Test('shared collection preserves TTL limit widening same-clock force and negati
     h.now = 1242; NewRead(A, 'target', opts); assert(h.reads == 20)
 end)
 
+Test('warm metadata uses scalar reads while public metadata stays detached', function()
+    local h, S, A = Boot(32)
+    local metadata = S.Services.BuffMetadataV3
+    for _, lane in pairs(h.facts) do
+        for _, row in ipairs(lane) do
+            local data = row.data
+            assert(metadata:Remember(data.buff_id, data.name, data.iconPath))
+            data.name, data.iconPath = nil, nil
+        end
+    end
+    local cached = metadata:GetCached(1001)
+    local info = metadata:GetInfo(1001)
+    assert(cached ~= info and cached.name == 'buff1' and info.iconPath == 'buff1.dds')
+    cached.name, info.iconPath = 'external', 'external.dds'
+    local publicCache, publicInfo = metadata.GetCached, metadata.GetInfo
+    local copiedReads, hits = 0, metadata.hits
+    debug.sethook(function()
+        local fn = debug.getinfo(2, 'f').func
+        if fn == publicCache or fn == publicInfo then copiedReads = copiedReads + 1 end
+    end, 'c')
+    local ok, map, meta = pcall(NewRead, A)
+    debug.sethook()
+    assert(ok, map)
+    assert(meta.rows == 96 and map[1001].name == 'buff1' and map[1001].iconPath == 'buff1.dds')
+    assert(h.reads == 99 and h.tipReads == 0 and h.metadataReads == 0)
+    assert(metadata.hits - hits == 192, 'scalar reads changed metadata hit accounting')
+    assert(copiedReads == 0, 'positive metadata allocated detached tables in the Aura read: ' .. copiedReads)
+end)
+
+Test('metadata scalar path preserves old or substituted hooks and immediately applies observed upgrades', function()
+    local h, S, A = Boot(1)
+    local M = S.Services.BuffMetadataV3
+    local data = h.facts.buff[1].data
+    data.name, data.iconPath = nil, nil
+    local oldCache, oldInfo = M.GetCached, M.GetInfo
+    local cacheCalls, infoCalls, remembers = 0, 0, 0
+    M.GetCached = function() cacheCalls = cacheCalls + 1; return false end
+    M.GetInfo = function() infoCalls = infoCalls + 1; return { name = 'supplied', iconPath = '' } end
+    local oldRemember = M.Remember
+    M.Remember = function(self, ...)
+        remembers = remembers + 1
+        return oldRemember(self, ...)
+    end
+    local map = NewRead(A, 'target', onlyBuff)
+    assert(map[1001].name == 'supplied' and map[1001].iconPath == '')
+    assert(cacheCalls == 1 and infoCalls == 1 and remembers == 1 and h.tipReads == 0)
+    M.GetCached, M.GetInfo, M.Remember = oldCache, oldInfo, oldRemember
+    assert(M:Remember(1001, '', 'observed.dds'))
+    local reads = h.reads
+    local improved = NewRead(A, 'target', onlyBuff)
+    assert(improved[1001].name == 'supplied' and improved[1001].iconPath == 'observed.dds')
+    assert(h.reads == reads and h.metadataReads == 0, 'metadata upgrade triggered another Native sample')
+
+    data.name = 'native name'
+    local function ReadIcon(_, id, ...)
+        assert(id == 1001 and select('#', ...) == 0, 'old hook arguments changed')
+        return setmetatable({}, { __index = function(_, key)
+            assert(key == 'iconPath', 'old hook read an unused metadata field')
+            return 'custom.dds'
+        end })
+    end
+    M.GetInfo = ReadIcon
+    local injected = NewRead(A, 'target', { buff = true, debuff = false, forceRefresh = true })
+    assert(injected[1001].name == 'native name' and injected[1001].iconPath == 'custom.dds')
+    S.Services.BuffMetadataV3 = { GetCached = oldCache, GetInfo = ReadIcon }
+    local legacy = NewRead(A, 'target', onlyBuff)
+    Equal(legacy, injected)
+end)
+
+Test('saturated Aura cache selects oldest samples without scanning the cache', function()
+    local h, _, A = Boot(0)
+    local originalPairs, visits = pairs, 0
+    pairs = function(value)
+        if value == A.cache then
+            return function(source, key)
+                local nextKey, nextValue = next(source, key)
+                if nextKey ~= nil then visits = visits + 1 end
+                return nextKey, nextValue
+            end, value, nil
+        end
+        return originalPairs(value)
+    end
+    local ok, err = pcall(function()
+        for round = 1, 2 do
+            for i = 1, 100 do
+                h.now = round * 100 + i
+                local map, meta = NewRead(A, 'team_probe_' .. i, onlyBuff)
+                assert(map and meta.complete and meta.available)
+            end
+            assert(A.cacheCount == 96 and A.cache.team_probe_4 == nil and A.cache.team_probe_5 ~= nil)
+        end
+    end)
+    pairs = originalPairs
+    assert(ok, err)
+    assert(h.reads == 200)
+    assert(visits == 0, 'saturated Aura cache visited entries while evicting: ' .. visits)
+end)
+
+Test('Aura cache age ignores hits and preserves force, failure, ties, rollback and reset', function()
+    local h, _, A = Boot(0)
+    A.cacheMax = 3
+    local function ReadAt(time, unit, force)
+        h.now = time
+        return NewRead(A, unit, { buff = true, debuff = false, forceRefresh = force })
+    end
+    ReadAt(1010, 'old'); ReadAt(1020, 'middle'); ReadAt(1030, 'recent')
+    ReadAt(1040, 'old'); assert(h.reads == 3)
+    ReadAt(1040, 'new'); assert(A.cache.old == nil and A.cache.middle ~= nil)
+    h.fail.UnitBuffCount = true
+    local _, failed = ReadAt(1040, 'middle', true)
+    assert(not failed.available and A.cache.middle.at == 1040)
+    h.fail.UnitBuffCount = nil
+    ReadAt(1050, 'current'); assert(A.cache.recent == nil and A.cache.middle ~= nil)
+    ReadAt(1050, 'tied'); assert(A.cache.new == nil and A.cache.middle ~= nil)
+    local _, _, rolledBack = ReadAt(900, 'rollback')
+    assert(rolledBack.at == 900 and A.cache.rollback == nil and A.cacheCount == 3)
+    ReadAt(1070, 'current', true)
+    local _, _, refreshed = ReadAt(1070, 'current')
+    assert(refreshed.at == 1070)
+
+    assert(A:ClearCache() and A.cacheCount == 0 and next(A.cache) == nil)
+    ReadAt(800, 'current'); assert(A.cache.current.at == 800 and A.cacheCount == 1)
+    A.cache = {}
+    ReadAt(900, 'replacement'); assert(A.cache.replacement.at == 900 and A.cacheCount == 1)
+    assert(A:ReleaseConsumer('normalized-test') and A.cacheCount == 0 and next(A.cache) == nil)
+end)
+
+Test('a nested Native sample can commit earlier than its older outer sample', function()
+    local h, _, A = Boot(0)
+    A.cacheMax = 2
+    assert(NewRead(A, 'old', onlyBuff))
+    h.onRead = function(_, unit)
+        if unit ~= 'outer' then return end
+        h.now = 1200
+        local _, _, inner = NewRead(A, 'inner', onlyBuff)
+        assert(inner.at == 1200)
+    end
+    h.now = 1100
+    local _, _, outer = NewRead(A, 'outer', onlyBuff)
+    assert(outer.at == 1100 and A.cache.old == nil)
+    h.now = 1300
+    assert(NewRead(A, 'next', onlyBuff))
+    assert(A.cache.outer == nil and A.cache.inner ~= nil and A.cache.next ~= nil)
+end)
+
 Test('public defaults errors and arbitrary GetStatusMap snapshots keep their contract', function()
     local h, S, A = Boot(1)
     local map, meta, summary = NewRead(A, 'target', {})

@@ -13,6 +13,8 @@ F.TransferFormatVersion=3
 
 local SCOPES={"player","target"}
 local CATEGORIES={"buff","debuff","auto"}
+local MAX_SHARE_BYTES=65535
+local PAGE_LABEL="RS-STATUS-PAGE"
 local function Copy(value)
     if type(value)~="table" then return value end
     local out={};for key,item in pairs(value) do out[key]=Copy(item) end;return out
@@ -101,6 +103,82 @@ function F:SerializeExport(data)
         lines[#lines+1]="COOLDOWN_"..string.upper(kind).."="..table.concat(ids or {},",")
     end
     return table.concat(lines,"\n")
+end
+
+function F:BuildTransferPages(text, capacity)
+    local transport = S.ReportCopyTransport
+    if not transport then return nil, "分段组件不可用" end
+    if type(text) ~= "string" or #text == 0 or #text > MAX_SHARE_BYTES then
+        return nil, "配置长度超出分享范围"
+    end
+    local id = "status-" .. transport:CopyChecksum(text)
+    return transport:BuildTextPages(text, capacity, id)
+end
+
+function F:GetTransferPage(session, index)
+    return S.ReportCopyTransport:GetTextPage(session, index, PAGE_LABEL)
+end
+
+-- 每段按内容校验，再按偏移拼回 v3 原文。收齐前不调用 ParseImportText 或写入配置。
+function F:ReceiveTransferPage(text, session)
+    local transport = S.ReportCopyTransport
+    if not transport then return nil, "分段组件不可用" end
+    if #text > transport.MaxEditorBytes then return nil, "分享分段太长" end
+    local id, index, total, wireBytes, wireCheck, rawBytes, rawCheck, offset, bytes, check, data = text:match(
+        "^RS%-STATUS%-PAGE%-1;ID=(status%-%x+);PAGE=(%d+)/(%d+);TOTAL_BYTES=(%d+);TOTAL_CHECK=(%x+);"
+        .. "RAW_BYTES=(%d+);RAW_CHECK=(%x+);OFFSET=(%d+);DATA_BYTES=(%d+);DATA_CHECK=(%x+);"
+        .. "DATA=(.*);RS%-STATUS%-PAGE%-END$")
+    index, total, wireBytes, rawBytes, offset, bytes = tonumber(index), tonumber(total), tonumber(wireBytes),
+        tonumber(rawBytes), tonumber(offset), tonumber(bytes)
+    if not id or id ~= "status-" .. rawCheck or index < 1 or index > total or total > 512
+        or rawBytes < 1 or rawBytes > MAX_SHARE_BYTES or wireBytes < rawBytes or wireBytes > rawBytes * 2
+        or #wireCheck ~= 8 or #rawCheck ~= 8 or #data ~= bytes or bytes == 0 or offset + bytes > wireBytes
+        or data:find("[\r\n]") or transport:CopyChecksum(data) ~= check then
+        return nil, "分享分段不完整或校验失败"
+    end
+    if session then
+        if id ~= session.id or total ~= session.total or wireBytes ~= session.wireBytes
+            or wireCheck ~= session.wireCheck or rawBytes ~= session.rawBytes then
+            return nil, "检测到另一份配置或不同的分段。请切换页签后返回，再接收新的分享"
+        end
+    else
+        session = { id = id, total = total, wireBytes = wireBytes, wireCheck = wireCheck, rawBytes = rawBytes,
+            parts = {}, received = 0, bytes = 0 }
+    end
+    local previous = session.parts[index]
+    if previous then
+        if previous.data ~= data or previous.offset ~= offset then return nil, "同一页码的内容不一致" end
+        if session.received < total then return session end
+    elseif session.bytes + bytes > wireBytes then
+        return nil, "分享分段超出整份配置长度"
+    end
+    local before, after = session.parts[index - 1], session.parts[index + 1]
+    if (index == 1 and offset ~= 0) or (index == total and offset + bytes ~= wireBytes)
+        or (before and before.offset + #before.data ~= offset) or (after and offset + bytes ~= after.offset) then
+        return nil, "分享分段的偏移不连续"
+    end
+    local current = previous or { data = data, offset = offset }
+    if session.received + 1 < total then
+        session.parts[index], session.received, session.bytes = current, session.received + 1, session.bytes + bytes
+        return session
+    end
+
+    local parts, position = {}, 0
+    for i = 1, total do
+        local part = i == index and current or session.parts[i]
+        if not part or part.offset ~= position then return nil, "分享分段的偏移不连续" end
+        parts[i], position = part.data, position + #part.data
+    end
+    local wire = table.concat(parts)
+    local raw = wire:gsub("\\([\\rn])", { ["\\"] = "\\", r = "\r", n = "\n" })
+    if #wire ~= wireBytes or #raw ~= rawBytes or transport:CopyChecksum(wire) ~= wireCheck
+        or transport:CopyChecksum(raw) ~= rawCheck then
+        return nil, "完整配置校验失败"
+    end
+    if not previous then
+        session.parts[index], session.received, session.bytes = current, total, session.bytes + bytes
+    end
+    return session, nil, raw
 end
 
 function F:ParseImportText(text)
@@ -298,5 +376,8 @@ function F:ImportTrackedIds(text,category,mode,scope)
 end
 
 F.Commands.ExportAll=function(_,mode) return F:ExportAll(mode) end
+F.Commands.BuildTransferPages=function(_,text,capacity) return F:BuildTransferPages(text,capacity) end
+F.Commands.GetTransferPage=function(_,session,index) return F:GetTransferPage(session,index) end
+F.Commands.ReceiveTransferPage=function(_,text,session) return F:ReceiveTransferPage(text,session) end
 F.Commands.PreviewImport=function(_,data,mode) return F:PreviewImport(data,mode) end
 F.Commands.ImportTrackedIds=function(_,text,category,mode,scope) return F:ImportTrackedIds(text,category,mode,scope) end

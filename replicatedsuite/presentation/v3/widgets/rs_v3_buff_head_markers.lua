@@ -40,6 +40,7 @@ P.TargetAliasHudContractVersion = 2
 
 P.PvpPatch = "pvp-hud-1"
 P.contentDirty = true
+P.auraDirty = {player=false,target=false}
 P.dynamicDirty = {distance=false,cast=false}
 P.motionMetrics = { frames=0, rootWrites=0, contentBuilds=0, textureFailures=0, anchorFailures=0 }
 P.motionMetrics.partialUpdates,P.motionMetrics.partialDistanceWrites,P.motionMetrics.partialCastUpdates=0,0,0
@@ -252,6 +253,7 @@ function P:EnsurePools(settings)
         local pool = self.pools[scope]
         if not pool then pool={icons={},labels={}};self.pools[scope]=pool end
         pool.unitScope,pool.layer=UnitScope(scope),FixedLayer(scope) and 'fixed' or 'head'
+        pool.iconCleanupEnd = nil -- 重建或扩容后重新确认全部槽位的初始显隐。
         local required=layerSettings.componentLayer==true and RequiredIconCount(layerSettings) or iconCount
         -- 新建时就固定父链，绝不reparent已有Native控件。所有子项落在union正坐标内，
         -- 避免小父容器裁剪；移动只写这个无命中父容器，职业/装备/Buff不会逐个追赶血条。
@@ -286,23 +288,61 @@ function P:EnsurePools(settings)
     return true
 end
 
-local function HideIcon(marker)
-    if marker and marker.root then S.UI:SetVisible(marker.root, false, P.owner);marker.contentCommitted=false end
+local function CommitContentVisibility(widget, visible)
+    if type(S.UI.EnsureVisible)=="function" then
+        local accepted = S.UI:EnsureVisible(widget,visible,P.owner)==true
+        -- 无变化的 Aura 不再重绘；未确认的显示/隐藏要主动沿原 50ms 路径重试。
+        if not accepted then P.textureRetryAt=(S.NowMs and S.NowMs() or 0)+50 end
+        return accepted
+    end
+    S.UI:SetVisible(widget,visible,P.owner)
 end
+local function CommitCachedVisibility(widget, cache, key, visible)
+    if cache[key]==visible then return end
+    if CommitContentVisibility(widget,visible) then cache[key]=visible else cache[key]=nil end
+end
+local function SetIconVisibility(marker, visible)
+    if not marker or not marker.root then return end
+    local accepted=CommitContentVisibility(marker.root,visible)
+    marker.contentCommitted=visible and accepted
+    return accepted
+end
+local function HideIcon(marker)
+    return SetIconVisibility(marker,false)
+end
+-- 只清理可能显示的旧槽和新分配的槽。拒绝隐藏的槽保留到下一次提交，防止旧目标残影。
+local function HideUnusedIcons(pool, used, cleanupEnd)
+    local nextEnd, rejected = used, false
+    for index = used + 1, cleanupEnd or #pool.icons do
+        local accepted = HideIcon(pool.icons[index])
+        if not accepted then nextEnd = index end
+        if accepted == false then rejected = true end
+    end
+    pool.iconCleanupEnd, pool.iconHideRejected = nextEnd, rejected
+end
+local ROOT_VISIBILITY_VERIFY_MS = 250
+local function SubmitRootVisibility(pool, visible, verify)
+    pool.visibilityRequested = visible
+    if type(S.UI.EnsureVisible) == "function" then
+        if not verify and pool.rootVisibilityAccepted == true and pool.rootVisible == visible then return true end
+        local accepted = S.UI:EnsureVisible(pool.root, visible, P.owner) == true
+        pool.rootVisibilityAccepted = accepted
+        if accepted then pool.rootVisible = visible else pool.rootVisible = nil end
+        return accepted
+    end
+    S.UI:SetVisible(pool.root, visible, P.owner)
+    pool.rootVisible, pool.rootVisibilityAccepted = nil, nil
+    return true
+end
+
 local function HideScope(scope)
     local pool = P.pools[scope]
     if pool == nil then return end
     pool.dynamicLayout=nil
-    if pool.root then
-        pool.visibilityRequested=false
-        if type(S.UI.EnsureVisible)=="function" then
-            pool.rootVisibilityAccepted=S.UI:EnsureVisible(pool.root,false,P.owner)==true
-            if pool.rootVisibilityAccepted then pool.rootVisible=false else pool.rootVisible=nil end
-        else S.UI:SetVisible(pool.root,false,P.owner);pool.rootVisible=nil;pool.rootVisibilityAccepted=nil end
-    end
+    if pool.root then SubmitRootVisibility(pool, false, true) end
     pool.rootVisibilityReason=pool.rootVisibilityAccepted==false and "visibility_write_rejected" or "scope_hidden"
     pool.ready = false
-    for _, marker in ipairs(pool.icons) do HideIcon(marker) end
+    HideUnusedIcons(pool, 0, pool.iconCleanupEnd)
     if pool.labels then for _, label in ipairs(pool.labels) do if label.root then S.UI:SetVisible(label.root, false, P.owner) end end end
     if pool.cast then S.UI:SetVisible(pool.cast.root, false, P.owner) end
     if pool.info then
@@ -330,7 +370,22 @@ local function Place(pool, widget, x, y, w, h, component)
     pool.minX = math.min(pool.minX or x, x); pool.minY = math.min(pool.minY or y, y)
     pool.maxX = math.max(pool.maxX or x+w, x+w); pool.maxY = math.max(pool.maxY or y+h, y+h)
 end
-local function CommitPlacements(pool)
+-- 跨目标只复用控件相对同一父容器的已确认坐标；屏幕位置始终消费本帧投影。
+local function ConfirmChildAnchor(pool, widget, x, y, now, reuse)
+    local confirmed = pool.confirmedAnchors[widget]
+    if reuse and confirmed and confirmed.parent == pool.root and confirmed.x == x and confirmed.y == y
+        and now < confirmed.verifyAt then return true end
+    if S.UI:EnsureAnchor(widget, pool.root, x, y, P.owner) ~= true then
+        pool.confirmedAnchors[widget] = nil
+        return false
+    end
+    if not confirmed then confirmed = {}; pool.confirmedAnchors[widget] = confirmed end
+    confirmed.parent, confirmed.x, confirmed.y = pool.root, x, y
+    confirmed.verifyAt = now + ROOT_VISIBILITY_VERIFY_MS
+    return true
+end
+
+local function CommitPlacements(pool, now, reuse)
     if pool.componentPlacements then
         -- 分组件固定层只消费 Feature 的屏幕万分比投影。每组第一项是自己的锚点，
         -- 其余项保留原局部几何；一个组件的图标数/文字宽度不会移动其它组件。
@@ -364,10 +419,12 @@ local function CommitPlacements(pool)
     if type(S.UI.EnsureExtent)=="function" then
         accepted = S.UI:EnsureExtent(pool.root,pool.width,pool.height,P.owner) == true
     else S.UI:SetExtent(pool.root,pool.width,pool.height,P.owner) end
+    local canConfirm = type(S.UI.EnsureAnchor) == "function"
+    pool.confirmedAnchors = canConfirm and (pool.confirmedAnchors or {}) or nil
     for i=1,pool.placementCount do
         local row=pool.placements[i]
-        if type(S.UI.EnsureAnchor)=="function" then
-            if S.UI:EnsureAnchor(row.widget,pool.root,row.x-left,row.y-top,P.owner)~=true then accepted=false end
+        if canConfirm then
+            if not ConfirmChildAnchor(pool, row.widget, row.x-left, row.y-top, now, reuse) then accepted=false end
         else S.UI:SetAnchor(row.widget,pool.root,row.x-left,row.y-top,P.owner) end
     end
     pool.ready = accepted and pool.placementCount > 0
@@ -404,11 +461,10 @@ end
 P.ResolveIconFontSize = ResolveIconFontSize
 P.BuffIconFontSizeContractVersion = 1
 
-local function LayoutIcon(marker, size, showStacks, showTime, stackFontSize, timeFontSize)
+local function LayoutIcon(marker, size, stackFontSize, timeFontSize)
     local cache = marker.layout
-    if cache.size == size and cache.showStacks == showStacks and cache.showTime == showTime
-        and cache.stackFontSize == stackFontSize and cache.timeFontSize == timeFontSize then return end
-    cache.size, cache.showStacks, cache.showTime = size, showStacks, showTime
+    if cache.size == size and cache.stackFontSize == stackFontSize and cache.timeFontSize == timeFontSize then return end
+    cache.size = size
     cache.stackFontSize, cache.timeFontSize = stackFontSize, timeFontSize
     -- 剩余时间标签嵌在图标右下角，不增加行高，始终可见且不撑开行；叠层计数保留在右上角。
     local totalH = size
@@ -425,8 +481,6 @@ local function LayoutIcon(marker, size, showStacks, showTime, stackFontSize, tim
     S.UI:SetExtent(marker.time, size - 1, 10, P.owner)
     S.UI:SetFontSize(marker.stack, stackFontSize, P.owner)
     S.UI:SetFontSize(marker.time, timeFontSize, P.owner)
-    S.UI:SetVisible(marker.stack, showStacks, P.owner)
-    S.UI:SetVisible(marker.time, showTime, P.owner)
 end
 
 local function TextWidth(text, fontSize)
@@ -459,10 +513,32 @@ function P.ComputeTargetAliasLayout(text, cfg, centerX, centerY, scale)
     return { text=text, x=x, y=y, width=width, height=height, font=font, alpha=alpha, enabled=cfg.enabled ~= false }
 end
 
+-- 只有已接受的文字才进入缓存。明确拒绝或异常时，50ms 后从当前事实重试。
+local function CommitDynamicText(widget, cache, key, text)
+    if cache[key]==text then return true end
+    local ok,result=pcall(widget.SetText,widget,text)
+    if ok~=true or result==false then
+        cache[key]=nil
+        P.textureRetryAt=(S.NowMs and S.NowMs() or 0)+50
+        return false
+    end
+    cache[key]=text
+    return true
+end
+
+local function UpdateIconLabels(marker, row, showStacks, showTime)
+    local stack = N(row.stack, 1)
+    -- 文字与显隐分别确认。文字已接受、显隐被拒时，下一次只重试显隐。
+    local stackReady=CommitDynamicText(marker.stack, marker, "stackText", showStacks and stack > 1 and tostring(math.floor(stack)) or "")
+    local timeReady=CommitDynamicText(marker.time, marker, "timeText", showTime and tostring(row.timeText or "--") or "")
+    CommitCachedVisibility(marker.stack,marker,"stackVisible",stackReady and showStacks)
+    CommitCachedVisibility(marker.time,marker,"timeVisible",timeReady and showTime)
+end
+
 local function ApplyIcon(marker, row, size, cfg, x, y, showStacks, showTime, scale,channel)
     local stackFontSize = ResolveIconFontSize(cfg, scale, size, "stack")
     local timeFontSize = ResolveIconFontSize(cfg, scale, size, "time")
-    LayoutIcon(marker, size, showStacks, showTime, stackFontSize, timeFontSize)
+    LayoutIcon(marker, size, stackFontSize, timeFontSize)
     if type(cfg) == "table" then S.UI:SetAlpha(marker.root, math.max(0.1, math.min(1, N(cfg.alpha, 1))), P.owner) end
     local path = tostring(row and row.iconPath or "")
     if (path ~= "" and path or UNKNOWN_ICON) ~= marker.iconPath then
@@ -477,7 +553,7 @@ local function ApplyIcon(marker, row, size, cfg, x, y, showStacks, showTime, sca
         if marker.grade ~= nil then
             S.UI:SetExtent(marker.grade, size, size, P.owner)
             S.UI:SetAnchor(marker.grade, marker.root, 0, 0, P.owner)
-            S.UI:SetVisible(marker.grade, false, P.owner)
+            CommitCachedVisibility(marker.grade,marker,"gradeVisible",false)
         end
     end
     if marker.grade ~= nil then
@@ -486,20 +562,17 @@ local function ApplyIcon(marker, row, size, cfg, x, y, showStacks, showTime, sca
                 if Texture(marker, "gradePath", marker.grade, gradePath) ~= true then HideIcon(marker); return false end
             else marker.gradePath = "" end
         end
-        S.UI:SetVisible(marker.grade, gradePath ~= "", P.owner)
+        CommitCachedVisibility(marker.grade,marker,"gradeVisible",gradePath ~= "")
     end
-    marker.stack:SetText((showStacks and N(row.stack, 1) > 1) and tostring(math.floor(N(row.stack, 1))) or "")
-    marker.time:SetText(showTime and tostring(row.timeText or "--") or "")
+    UpdateIconLabels(marker, row, showStacks, showTime)
     if channel then
         TextColor(marker.time,marker.scope,channel..'Time')
         if showStacks then TextColor(marker.stack,marker.scope,channel..'Stacks')end
     end
     -- 整行/整组已统一限制在屏幕内，各图标按精确槽位放置，避免成员堆叠。
     Place(P.pools[marker.scope], marker.root, x, y, size, size)
-    -- SetVisible 的 false 也表示无需重复写入；EnsureVisible 才能区分已接受与明确拒写。
-    -- 记录的是 RSUI 提交状态，不把它当作 GPU 像素读回。无该门面的旧测试宿主仍保持原绘制行为。
-    if type(S.UI.EnsureVisible)=="function" then marker.contentCommitted=S.UI:EnsureVisible(marker.root,true,P.owner)==true
-    else S.UI:SetVisible(marker.root,true,P.owner);marker.contentCommitted=nil end
+    SetIconVisibility(marker,true)
+    marker.auraId, marker.channel = row.id, channel
 end
 
 -- 渲染组件的横向图标行并返回已用槽数；整行作为一组限制边界，各图标保持精确间距。
@@ -719,18 +792,6 @@ local function CachedPlateLayout(scope, anchorX, anchorY, settings, buffCount, d
 end
 
 
--- 只提交变化的文字/进度；明确false或异常不提交缓存。
--- 失败先隐藏旧内容，由既有50ms内容重试恢复，不增加任务或Native采集。
-local function CommitDynamicText(widget, cache, key, text)
-    if cache[key]==text then return true end
-    local ok,result=pcall(widget.SetText,widget,text)
-    if ok~=true or result==false then
-        P.textureRetryAt=(S.NowMs and S.NowMs() or 0)+50
-        return false
-    end
-    cache[key]=text
-    return true
-end
 local function RenderCastContent(bar, cast)
     local cache=bar.layout
     local ratio=math.max(0,math.min(1,cast.totalMs>0 and cast.currMs/cast.totalMs or 0))
@@ -741,7 +802,7 @@ local function RenderCastContent(bar, cast)
     local text=cache.showText and (cast.spellName or "") or ""
     if not CommitDynamicText(bar.text,cache,"text",text) then accepted=false end
     if not accepted then
-        S.UI:SetVisible(bar.root,false,P.owner)
+        CommitContentVisibility(bar.root,false)
         P.textureRetryAt=(S.NowMs and S.NowMs() or 0)+50
     end
     return accepted
@@ -775,8 +836,8 @@ local function RenderCastBar(scope, cast, cfg, centerX, y, scale)
     S.UI:SetFontSize(bar.text, math.max(8, math.floor(N(cfg.fontSize, 10) * scale)), P.owner)
     S.UI:SetAnchor(bar.text, bar.root, 0, barH + 1, P.owner)
     S.UI:SetExtent(bar.text, barW, 14, P.owner)
-    S.UI:SetVisible(bar.text, showText, P.owner)
-    S.UI:SetVisible(bar.root, committed, P.owner)
+    CommitContentVisibility(bar.text,showText)
+    CommitContentVisibility(bar.root,committed)
 end
 
 -- 记录各作用域血条隐藏原因，为 RU 排查保留可见线索，如投影服务不可用、单位离屏、深度过滤。
@@ -965,14 +1026,14 @@ end
 
 local function RenderTextItem(pool, widget, cache, cacheField, item, component)
     if widget == nil then return end
-    if item == nil or item.text == "" then S.UI:SetVisible(widget,false,P.owner); cache[cacheField]=""; return end
+    if item == nil or item.text == "" then CommitContentVisibility(widget,false); cache[cacheField]=""; return end
     local rendered = item.displayText or item.text
-    if not CommitDynamicText(widget,cache,cacheField,rendered) then S.UI:SetVisible(widget,false,P.owner);return end
+    if not CommitDynamicText(widget,cache,cacheField,rendered) then CommitContentVisibility(widget,false);return end
     S.UI:SetFontSize(widget,item.font,P.owner)
     S.UI:SetAlpha(widget,item.alpha or 1,P.owner)
     S.UI:SetExtent(widget,item.width,item.height,P.owner)
     Place(pool,widget,item.x,item.y,item.width,item.height,component)
-    S.UI:SetVisible(widget,true,P.owner)
+    CommitContentVisibility(widget,true)
 end
 
 local function RenderInfo(scope, plates, infoCfg, components, centerX, y, fontSize, scale)
@@ -997,7 +1058,7 @@ local function RenderInfo(scope, plates, infoCfg, components, centerX, y, fontSi
             S.UI:SetAlpha(info.iconRoot,g.iconAlpha,P.owner)
             Place(pool,info.iconRoot,g.iconX,g.iconY,g.iconSize,g.iconSize,'class')
         end
-        S.UI:SetVisible(info.iconRoot,showIcon,P.owner)
+        CommitContentVisibility(info.iconRoot,showIcon)
     end
 end
 
@@ -1015,24 +1076,55 @@ local function RenderTargetAlias(scope, plates, centerX, centerY, scale, setting
     local g = P.ComputeTargetAliasLayout(text, cfg, centerX, centerY, scale)
     if text == "" or g.enabled ~= true then
         info.aliasText = ""
-        S.UI:SetVisible(root, false, P.owner)
+        CommitContentVisibility(root,false)
         return
     end
-    if info.aliasText ~= text then root:SetText(text); info.aliasText = text end
+    if not CommitDynamicText(root,info,"aliasText",text) then CommitContentVisibility(root,false);return end
     S.UI:SetFontSize(root, g.font, P.owner)
     S.UI:SetAlpha(root, g.alpha, P.owner)
     S.UI:SetExtent(root, g.width, g.height, P.owner)
     Place(pool, root, g.x, g.y, g.width, g.height,'alias')
-    S.UI:SetVisible(root, true, P.owner)
+    CommitContentVisibility(root,true)
 end
 
-local function RenderScope(scope, settings)
+-- 使用本帧投影复核槽位身份。复用失败或有其它内容变化时，走同帧的完整提交。
+local function UpdateAuraLabels(pool, settings, plates)
+    local components = settings.components or {}
+    local buffs, debuffs = plates.buffs, plates.debuffs
+    local buffCount = (not components.buffs or components.buffs.enabled ~= false) and #buffs or 0
+    local debuffCount = (not components.debuffs or components.debuffs.enabled ~= false) and #debuffs or 0
+    if buffCount + debuffCount ~= pool.auraSlotCount then return false end
+    local showStacks, showTime = settings.headShowStacks ~= false, settings.headShowTime ~= false
+    for i = 1, pool.auraSlotCount do
+        local row, channel
+        if i <= buffCount then row, channel = buffs[i], "buff"
+        else row, channel = debuffs[i - buffCount], "debuff" end
+        local marker = pool.icons[i]
+        local icon = row.iconPath ~= "" and row.iconPath or UNKNOWN_ICON
+        if not marker or marker.contentCommitted ~= true or marker.channel ~= channel or marker.auraId ~= row.id or marker.iconPath ~= icon then
+            return false
+        end
+        UpdateIconLabels(marker, row, showStacks, showTime)
+    end
+    return true
+end
+
+local function RenderScope(scope, settings, labelsOnly, now, reuseAnchors)
     local pool = P.pools[scope]
     if pool == nil then return end
     local unitScope=UnitScope(scope)
     if ScopeEnabled(unitScope, settings) ~= true then HideScope(scope); return end
     if unitScope=='target'and type(Feature.IsTargetSelf)=='function'and Feature:IsTargetSelf()then HideScope(scope);return end
-    local plates = Feature:GetPlatesProjection(unitScope, settings)
+    -- 只在新数据到达时复核稳定布局；Native 漂移和拒写仍沿原有完整提交/重试路径恢复。
+    if labelsOnly and pool.ready and not pool.iconHideRejected and pool.verifyContentAt and now < pool.verifyContentAt then
+        local labels = Feature:GetPlatesProjection(unitScope, settings, true)
+        if UpdateAuraLabels(pool, settings, labels) then return end
+    end
+    local plates = Feature:GetPlatesProjection(unitScope, settings, "hud")
+    pool.verifyContentAt = now + ROOT_VISIBILITY_VERIFY_MS
+    -- 绘制中断时保留全池清理路径；整组图标提交后再缩小边界。
+    local cleanupEnd = pool.iconCleanupEnd
+    pool.iconCleanupEnd = nil
     -- 所有内容在单位原点生成；屏幕移动留给MotionTick，绝不在这里重读投影Native。
     local anchorX, anchorY = 0, 0
     pool.placementCount, pool.minX, pool.minY, pool.maxX, pool.maxY = 0, nil, nil, nil, nil
@@ -1079,6 +1171,7 @@ local function RenderScope(scope, settings)
         pool.currentComponent='debuffs'
         slot = slot + RenderRows(scope, pool, debuffRows, components.debuffs or {}, bar.centerX, L.debuff.firstTop, showStacks, showTime, slot, L.debuff.size, L.debuff.spacing, L.debuff.maxPerRow, L.debuff.maxRows, L.debuff.rowGap, 1, scale,'debuff')
     end
+    pool.auraSlotCount = slot
     -- 冷却行占单位锚点相对固定槽，不参与 Buff/Debuff/Info/Cast 兄弟几何；组件显现不能推动其它组件。
     local cooldownCfg = components.cooldowns or {}
     local cooldownRows = unitScope == "player" and (plates.cooldowns or {}) or {}
@@ -1111,7 +1204,7 @@ local function RenderScope(scope, settings)
     -- 装备侧栏使用预计算分组，整组应用边界限制。
     slot = slot + ApplyEquipGroup(scope, pool, plates, components, L.leftGroup, slot, scale)
     slot = slot + ApplyEquipGroup(scope, pool, plates, components, L.rightGroup, slot, scale)
-    for index = slot + 1, #pool.icons do HideIcon(pool.icons[index]) end
+    HideUnusedIcons(pool, slot, cleanupEnd)
 
     -- Info 行（职业名、装备评分、距离）自动置于实际行上方。
     if infoCfg.enabled ~= false then
@@ -1119,10 +1212,10 @@ local function RenderScope(scope, settings)
     else
         local info = pool.info
         if info then
-            if info.classTextRoot then S.UI:SetVisible(info.classTextRoot, false, P.owner) end
-            if info.gearRoot then S.UI:SetVisible(info.gearRoot, false, P.owner) end
-            if info.distanceRoot then S.UI:SetVisible(info.distanceRoot, false, P.owner) end
-            if info.iconRoot then S.UI:SetVisible(info.iconRoot, false, P.owner) end
+            if info.classTextRoot then CommitContentVisibility(info.classTextRoot,false) end
+            if info.gearRoot then CommitContentVisibility(info.gearRoot,false) end
+            if info.distanceRoot then CommitContentVisibility(info.distanceRoot,false) end
+            if info.iconRoot then CommitContentVisibility(info.iconRoot,false) end
         end
     end
     RenderTargetAlias(scope, plates, bar.centerX, bar.centerY, scale,settings)
@@ -1134,9 +1227,9 @@ local function RenderScope(scope, settings)
         RenderCastBar(scope, plates.cast, castCfg, bar.centerX, L.cast.top, scale)
     else
         local cast = pool.cast
-        if cast then S.UI:SetVisible(cast.root, false, P.owner) end
+        if cast then CommitContentVisibility(cast.root,false) end
     end
-    CommitPlacements(pool)
+    CommitPlacements(pool, now, reuseAnchors)
 end
 
 -- 校准时只隐藏正式 HUD，不能 Disable 或释放 Consumer，否则会丢真实锚点并改变采集生命周期。
@@ -1163,12 +1256,17 @@ function P:IsCalibrationSuppressed() return self.calibrationSuppressed == true e
 
 -- raw投影与raw视口只转换一次。组内子项全部不动，边缘裁剪平移整个union，
 -- 禁止逐图标clamp/插值（会引入空间误导）；原生点不可用或在屏幕后时立即隐藏整组。
-local function MoveRoots()
+local function MoveRoots(now, verify)
+    now = now or (S.NowMs and S.NowMs() or 0)
+    if verify or P.rootVisibilityCheckAt == nil or now >= P.rootVisibilityCheckAt then
+        verify = true
+        P.rootVisibilityCheckAt = now + ROOT_VISIBILITY_VERIFY_MS
+    end
     local w,h
     if type(Feature.GetHeadViewport)=="function" then w,h=Feature:GetHeadViewport() end
     for _,scope in ipairs(POOL_KEYS) do
         local pool=P.pools[scope]
-        local settings=LayerSettings(scope)
+        local settings=pool and LayerSettings(scope)
         if pool and settings then
         local unitScope=UnitScope(scope)
         local placement=type(settings.placement)=='table'and settings.placement or {}
@@ -1176,7 +1274,7 @@ local function MoveRoots()
         local viewportW,viewportH=w,h
         if pool.componentPlacements then
             if type(Feature.GetFixedHudViewport)=='function'then viewportW,viewportH=Feature:GetFixedHudViewport()end
-            if pool.placementViewportW~=viewportW or pool.placementViewportH~=viewportH or pool.fixedPlacementError then CommitPlacements(pool) end
+            if pool.placementViewportW~=viewportW or pool.placementViewportH~=viewportH or pool.fixedPlacementError then CommitPlacements(pool, now) end
             x,y,depth,source=0,0,1,'fixed_components'
             if type(Feature.IsHudUnitAvailable)=='function'and not Feature:IsHudUnitAvailable(unitScope)then x,y,err=nil,nil,'unit_unavailable'end
         elseif placement.mode=='fixed'and type(Feature.ComputeFixedHudAnchor)=='function'then
@@ -1192,8 +1290,9 @@ local function MoveRoots()
             pool.lastAnchorFailure=reason
         elseif pool then pool.lastAnchorFailure=nil end
         local selfTarget=unitScope=='target'and type(Feature.IsTargetSelf)=='function'and Feature:IsTargetSelf()
-        local show=pool and pool.ready==true and valid and not selfTarget
-        local visibilityReason=not valid and "native_anchor_unavailable" or not (pool and pool.ready) and "layout_not_ready" or "visible"
+        local show=pool.ready==true and valid and not selfTarget and not pool.iconHideRejected
+        local visibilityReason=not valid and "native_anchor_unavailable" or pool.iconHideRejected and "icon_hide_rejected"
+            or not pool.ready and "layout_not_ready" or "visible"
         if show then
             x,y=x+pool.offsetX,y+pool.offsetY
             -- 固定锚点遵守用户校准坐标；不能按内容包围盒夹紧，否则文字/图标变化会拖动整组。
@@ -1216,17 +1315,12 @@ local function MoveRoots()
                 end
             end
         end
-        if pool and pool.root then
-            pool.visibilityRequested=show==true
-            if type(S.UI.EnsureVisible)=="function" then
-                local accepted=S.UI:EnsureVisible(pool.root,show==true,P.owner)
-                pool.rootVisibilityAccepted=accepted==true
-                if accepted==true then pool.rootVisible=show==true else pool.rootVisible=nil end
-                if accepted~=true then visibilityReason="visibility_write_rejected" end
-            else S.UI:SetVisible(pool.root,show==true,P.owner);pool.rootVisible=nil;pool.rootVisibilityAccepted=nil end
+        if pool.root then
+            -- 显隐边沿和拒写每帧提交；已确认的稳定状态只在内容重建或短周期时回读校验。
+            if not SubmitRootVisibility(pool, show == true, verify) then visibilityReason="visibility_write_rejected" end
             pool.rootVisibilityReason=visibilityReason
         end
-        elseif pool then HideScope(scope) end
+        elseif pool and (pool.ready ~= false or pool.rootVisible ~= false) then HideScope(scope) end
     end
 end
 
@@ -1253,7 +1347,7 @@ local function UpdateDynamicContent()
                     if item and pool.info.distanceText~=text then
                         if CommitDynamicText(pool.info.distanceRoot,pool.info,"distanceText",text) then
                             P.motionMetrics.partialDistanceWrites=P.motionMetrics.partialDistanceWrites+1
-                        else S.UI:SetVisible(pool.info.distanceRoot,false,P.owner) end
+                        else CommitContentVisibility(pool.info.distanceRoot,false) end
                     end
                     if item then TextColor(pool.info.distanceRoot,scope,'distance',facts.distance.meters)end
                 end
@@ -1271,43 +1365,75 @@ local function UpdateDynamicContent()
     P.motionMetrics.partialUpdates=P.motionMetrics.partialUpdates+1
     return true
 end
+local function UiEnvironmentRevision()
+    local layout = S.Layout
+    if layout and type(layout.GetUiEnvironmentRevision)=="function" then
+        local revision = layout:GetUiEnvironmentRevision()
+        return tonumber(revision) or 0
+    end
+    return layout and tonumber(layout.metricsRevision) or 0
+end
 function P:MotionTick()
     if self.running~=true then return false end
     self.motionMetrics.frames=self.motionMetrics.frames+1
     if self.calibrationSuppressed==true then return true end
     local now=S.NowMs and S.NowMs() or 0
     if self.contentDirty or (self.textureRetryAt and now>=self.textureRetryAt) then return self:VisualTick() end
+    if self.auraDirty.player or self.auraDirty.target then
+        -- 动态更新可能属于另一单位；混合变更、环境边沿或拒写恢复走原完整提交，不能丢同帧事实。
+        if self.textureRetryAt or (self.dynamicDirty.distance and self.auraDirty.player) or self.dynamicDirty.cast
+            or self.renderedSettingsRevision==nil or self.renderedSettingsRevision~=Feature.settingsRevision
+            or self.renderedEnvironmentRevision~=UiEnvironmentRevision() then return self:VisualTick() end
+        local labelsOnly = self.auraDirty.player ~= true and self.auraDirty.target ~= true and not self.dynamicDirty.distance
+        if self.auraDirty.player and self.auraDirty.target then return self:VisualTick(nil, labelsOnly) end
+        return self:VisualTick(self.auraDirty.player and "player" or "target", labelsOnly)
+    end
     if self.dynamicDirty.distance or self.dynamicDirty.cast then
         -- 拒绝写入可能让完整渲染漏掉位置；通过完整布局恢复，即使重试时间之前已有新事实。
         if self.textureRetryAt then return self:VisualTick() end
         if not UpdateDynamicContent() then return self:VisualTick() end
         self.dynamicDirty.distance,self.dynamicDirty.cast=false,false
     end
-    MoveRoots()
+    MoveRoots(now)
     return true
 end
 
-function P:VisualTick()
+function P:VisualTick(auraScope, labelsOnly)
     if self.running ~= true then return false end
+    if auraScope ~= "player" and auraScope ~= "target" then auraScope = nil end
     self.metrics.ticks = self.metrics.ticks + 1
     self.contentDirty, self.textureRetryAt = false, nil
+    self.auraDirty.player,self.auraDirty.target=false,false
     self.dynamicDirty.distance,self.dynamicDirty.cast=false,false
     self.motionMetrics.contentBuilds = self.motionMetrics.contentBuilds + 1
     if self.calibrationSuppressed == true then self:HideAll(); return true end
     local policy = Settings()
     if policy.headEnabled == false then self:HideAll(); return true end
-    local rendered = false
-    for _, scope in ipairs(POOL_KEYS) do
-        local settings = LayerSettings(scope)
-        if settings and ScopeEnabled(UnitScope(scope), settings) and HasRenderableComponents(settings, UnitScope(scope)) then
-            if not self.pools[scope] or not self.pools[scope].root then
-                local ok,err=self:EnsurePools(policy)
-                if not ok then self:HideAll();return false,err end
-            end
-            RenderScope(scope, settings); rendered = true
-        else HideScope(scope) end
+    if auraScope == nil then
+        local environment = UiEnvironmentRevision()
+        if self.renderedEnvironmentRevision ~= environment then
+            for _, pool in pairs(self.pools) do pool.iconCleanupEnd = nil end
+        end
+        self.renderedSettingsRevision,self.renderedEnvironmentRevision=Feature.settingsRevision,environment
     end
-    if rendered ~= true then self:HideAll() else MoveRoots() end
+    local rendered = false
+    local now = S.NowMs and S.NowMs() or 0
+    for _, scope in ipairs(POOL_KEYS) do
+        local unitScope = UnitScope(scope)
+        if auraScope == nil or auraScope == unitScope then
+            local settings = LayerSettings(scope)
+            if settings and ScopeEnabled(unitScope, settings) and HasRenderableComponents(settings, unitScope) then
+                if not self.pools[scope] or not self.pools[scope].root then
+                    if auraScope ~= nil then return self:VisualTick() end
+                    local ok,err=self:EnsurePools(policy)
+                    if not ok then self:HideAll();return false,err end
+                end
+                RenderScope(scope, settings, labelsOnly, now, auraScope ~= nil and not labelsOnly); rendered = true
+            else HideScope(scope) end
+        end
+    end
+    -- 只更新一侧内容时，两侧父容器仍消费本帧坐标。
+    if rendered or auraScope ~= nil then MoveRoots(now, auraScope == nil and not labelsOnly) else self:HideAll() end
     return true
 end
 
@@ -1328,11 +1454,18 @@ function P:Start()
     if type(S.Events.SubscribeInternal) == "function" then
         S.Events:UnsubscribeInternalOwner(self)
         -- 多个数据lane同一帧发布只置一次dirty；身份失效立即清屏，不能等内容轮询。
-        S.Events:SubscribeInternal("v3.buff_display.plates.updated", self, function(_,reason)
-            if reason=="distance" then P.dynamicDirty.distance=true
+        S.Events:SubscribeInternal("v3.buff_display.plates.updated", self, function(_,reason,auraScope,labelsOnly)
+            if reason=="target_identity_invalidated" then
+                P.auraDirty.target=true
+                HideScope("target");HideScope("target_fixed")
+            elseif labelsOnly == true then
+                -- 同帧已有换目标、换装备或增减图标时，文字通知不能覆盖完整刷新。
+                if auraScope ~= "target" and not P.auraDirty.player then P.auraDirty.player = "labels" end
+                if auraScope ~= "player" and not P.auraDirty.target then P.auraDirty.target = "labels" end
+            elseif auraScope=="player" or auraScope=="target" then P.auraDirty[auraScope]=true
+            elseif reason=="distance" then P.dynamicDirty.distance=true
             elseif reason=="cast" then P.dynamicDirty.cast=true
             else P.contentDirty=true end
-            if reason=="target_identity_invalidated" then HideScope("target");HideScope("target_fixed") end
         end)
         S.Events:SubscribeInternal("v3.buff_display.plates.motion", self, function() return P:MotionTick() end)
     end
@@ -1350,7 +1483,8 @@ function P:Stop(reason)
         if releaseOk == true then self.consumerHeld = false end
     end
     self.running = false
-    self.contentDirty, self.textureRetryAt = true, nil
+    self.contentDirty, self.textureRetryAt, self.rootVisibilityCheckAt = true, nil, nil
+    self.auraDirty.player,self.auraDirty.target=false,false
     plateLayoutCache, plateLayoutRevision = {}, nil -- 停用释放旧配置引用；下次启动重新确认几何。
     iconGridCache, iconGridRevision = {}, nil
     self:HideAll()

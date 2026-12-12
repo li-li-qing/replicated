@@ -93,7 +93,9 @@ end)
 Test('inline tracking command exception stays visible and enters diagnostic history',function()
     local S,F,p,h,c=Boot();F.Commands.SetTrackedPlacement=function()error('injected_tracking_exception')end
     local view=h.widgets.v3_buff_library_table;local col;for _,v in ipairs(view.spec.columns)do if v.id=='player_buff'then col=v end end
-    local callOk,result=pcall(col.onClick,view.items[1]);assert(callOk and result==false,'exception escaped without feedback')
+    local row
+    for _,item in ipairs(view.items) do if item.category=='buff' then row=item;break end end
+    local callOk,result=pcall(col.onClick,assert(row));assert(callOk and result==false,'exception escaped without feedback')
     assert(h.widgets.v3_buff_library_status.text:find('injected_tracking_exception',1,true))
     local hit;for _,v in ipairs(c.logs)do if v.code=='BUFF_TRACKING_COMMAND_FAILED'then hit=v end end;assert(hit and hit.context.stage=='command')
 end)
@@ -156,7 +158,9 @@ Test('capacity rejection restores configuration and does not perform partial sav
     assert(F.lastLibraryImport.result.rejected==1)
 end)
 Test('post-commit inline view exception reports durable saved status',function()
-    local S,F,p,h,c=Boot();local view=h.widgets.v3_buff_library_table;local row=view.items[1]
+    local S,F,p,h,c=Boot();local view=h.widgets.v3_buff_library_table;local row
+    for _,item in ipairs(view.items) do if item.category=='buff' then row=item;break end end
+    assert(row)
     view.SetItems=function()error('injected_view_exception')end
     local col;for _,v in ipairs(view.spec.columns)do if v.id=='player_buff'then col=v end end
     assert(col.onClick(row)==true and F:IsTrackedPlacement(row.id,'player','buff') and c.writes>=4)
@@ -213,7 +217,11 @@ Test('bulk import preserves numeric window configuration through Transport3 loss
         F.State.widgetWindow.userMoved=true;F.State.widgetWindow.coordinateSpace='logical-free-v2';F.State.widgetWindow.x=100;F.State.widgetWindow.y=120;F.State.widgetWindow.normalizedCenterX=0.82991701364517212;F.State.widgetWindow.normalizedCenterY=0.19861100614070892;return true
     end,0,'numeric_window_fixture',true))
     assert(F.Commands:ImportBuiltinPack('recommended',true))
-    local before=Copy(F.State);assert(#before.settings.tracked.player.auto>390 and #before.settings.tracked.target.auto>390)
+    local before=Copy(F.State)
+    for _,scope in ipairs({'player','target'}) do
+        local tracked=before.settings.tracked[scope]
+        assert(#tracked.auto>0 and #tracked.auto+#tracked.buff+#tracked.debuff>450)
+    end
     local _,fresh=Boot({disk=c.disk})
     assert(math.abs(fresh.State.widgetWindow.normalizedCenterX-before.widgetWindow.normalizedCenterX)<0.000001)
     assert(math.abs(fresh.State.widgetWindow.normalizedCenterY-before.widgetWindow.normalizedCenterY)<0.000001)

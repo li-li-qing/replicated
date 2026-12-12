@@ -116,5 +116,33 @@ Test('native combat tail cannot replace the local receipt timestamp', function()
         assert(fact.amount == 9000 and fact.abilityName == 'Triple Slash', 'known damage fields changed')
     end
 end)
+Test('self-only ingress drops unrelated combat before endpoint reads and dispatch',function()
+    local h=Boot();local calls,reads=0,0
+    local identity=h.S.Services.UnitIdentityV3
+    identity.IsPlayerIdentityReady=function()return true end
+    identity.ResolveCombatEndpoint=function()reads=reads+1 end
+    assert(h.bus:Subscribe({},function()calls=calls+1 end,{scope='self'}))
+    for i=1,1000 do h.bus:_OnCombatRaw('private','other-id','SPELL_DAMAGE','Other','Enemy',11,'Hit',0,100,true)end
+    assert(calls==0 and reads==0,'unrelated crowd attacks still entered native identity and consumer work')
+    assert(h.bus:GetHealth().privateUnrelatedFiltered==1000)
+    h.bus:_OnCombatRaw('private','self-id','SPELL_DAMAGE','Self','Enemy',11,'Hit',0,100,true)
+    h.bus:_OnCombatRaw('private','self-id','SPELL_DAMAGE','Enemy','Self',11,'Hit',0,100,true)
+    h.bus:_OnDeathNotice('Enemy')
+    assert(calls==3 and reads==2,'own outgoing/incoming damage or independent death notice was lost')
+end)
+Test('all-scope demand and uncertain identity preserve private combat rows',function()
+    local h=Boot();local calls=0;local ready=true
+    h.S.Services.UnitIdentityV3.IsPlayerIdentityReady=function()return ready end
+    assert(h.bus:Subscribe({},function()calls=calls+1 end,{scope='self'}))
+    h.bus._StartGlobalBridge=function(self)self.globalActive=true;return true end
+    local all={};assert(h.bus:Subscribe(all,function()end,{scope='all'}))
+    h.bus:_OnCombatRaw('private','other-id','SPELL_DAMAGE','Other','Enemy',11,'Hit',0,100,true)
+    assert(calls==1,'all-scope private slice was filtered')
+    assert(h.bus:Unsubscribe(all));ready=false
+    h.bus:_OnCombatRaw('private','other-id','SPELL_DAMAGE','Other','Enemy',11,'Hit',0,100,true)
+    ready=true
+    h.bus:_OnCombatRaw('private','other-id','SPELL_DAMAGE','','Enemy',11,'Hit',0,100,true)
+    assert(calls==3,'uncertain player identity or missing endpoint was treated as unrelated')
+end)
 print('COMBAT BUS LIFECYCLE RESULT ' .. passed .. ' passed / ' .. failed .. ' failed (' .. _VERSION .. ')')
 if failed > 0 then error('combat bus lifecycle failures: ' .. failed) end

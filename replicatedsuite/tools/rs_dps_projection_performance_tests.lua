@@ -151,6 +151,13 @@ Test('candidate cap preserves total count and self beyond 512 ranks',function()
     local value=h.D:GetProjection({displayRows=512,overview=true})
     assert(#value.rows==512 and value.totalRows==601 and value.truncated and value.totals.actorCount==601)
     assert(value.rows[1].key=='name:me' and value.rows[1].rank==601,'self candidate beyond retained prefix was lost')
+    local candidateSorts,_,sets=Counts(h,function()return h.D:GetOverviewCandidates()end)
+    assert(candidateSorts==1,'only the over-cap bucket should sort')
+    local candidates=sets.PVE.friendly.rows
+    assert(#candidates==#value.rows)
+    for index,row in ipairs(candidates) do assert(row.key==value.rows[index].key,'different cap or tie ordering') end
+    candidates[1].damage=-100;sets.PVE.friendly.rows={}
+    assert(h.D:GetOverviewCandidates().PVE.friendly.rows[1].damage==1,'candidate mutation reached the Domain')
     h.settings.alwaysShowSelf=false
     local sorts,scans,other=Counts(h,function()return h.D:GetProjection({displayRows=2})end)
     assert(sorts==0 and scans==0 and #other.rows==2 and other.rows[1].rank==1 and other.rows[2].rank==2)

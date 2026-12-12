@@ -43,10 +43,10 @@ T('four explicit channels are independent and first manual placement retires hid
 end)
 T('management tracked view aggregates scope labels and filters channels',function()
  local h,S,F=Boot({noRenderer=true});if type(F.GetManagementProjection)~='function' then for _,file in ipairs({'data/rs_skill_effects.lua','data/rs_combat_ability_catalog.lua','data/ids/rs_buff_ids.lua','data/rs_status_tracking_catalog.lua'}) do dofile(file) end;dofile('features/combat/buff_display/rs_buff_display_management.lua') end
- assert(F:SetTrackedChannel(21,'player','buff',true))
- assert(F:SetTrackedChannel(21,'target','buff',true))
+ assert(F:SetTrackedChannel(127,'player','buff',true))
+ assert(F:SetTrackedChannel(127,'target','buff',true))
  local rows=F:GetManagementProjection({view='tracked',filter='all'})
- local row;for _,v in ipairs(rows) do if v.id==21 then row=v break end end
+ local row;for _,v in ipairs(rows) do if v.id==127 then row=v break end end
  assert(row and row.trackedText=='自身·Buff / 目标·Buff',row and row.trackedText or 'missing')
  assert(#F:GetManagementProjection({view='tracked',filter='player'})==1,'player filter')
  assert(#F:GetManagementProjection({view='tracked',filter='target'})==1,'target filter')

@@ -6,7 +6,7 @@ local S = ReplicatedSuite
 S.Data = S.Data or {}
 
 -- 技能与直接施加的 Buff/Debuff ID、中文名来自 wiki.archerage.to/ru-cn 技能库。
--- Wiki 不可靠区分正负效果，也无结构化连锁数据；kind/target 未经实机确认时保留 unknown，连锁待补 chains。
+-- Wiki 的资源标签和分组都有例外；极性取逐条复核结果，缺少证据时保留 unknown。
 -- trees 按天赋 slug 保存技能与 effects，buffs 按效果 ID 索引。欢乐（joy，计算器 key14）无 Wiki 页面，暂留空。
 S.Data.SkillEffects = {
     version = 3,
@@ -462,6 +462,163 @@ do
     B[2374] = { name = "倒地免疫", kind = "buff" }
     B[2377] = { name = "恐惧免疫", kind = "buff" }
     B[5929] = { name = "枪刺免疫", kind = "buff" }
+end
+
+do
+    -- 按 RU Wiki 的效果说明与诊断中的追踪记录复核极性。来源有冲突且无法确认的条目仍按 Auto 处理。
+    -- 保留旧极性供目录 v1/v2 的存档恢复重建原追踪分组。
+    local library = S.Data.SkillEffects
+    local reviewVersion = 3
+    local reviewed = {
+        buff = {
+            127, 131, 182, 220, 256, 328, 329, 330, 340, 404, 431, 445,
+            446, 447, 448, 451, 452, 453, 454, 499, 542, 552, 554, 555,
+            556, 599, 600, 601, 656, 657, 658, 659, 660, 662, 663, 664,
+            667, 745, 778, 794, 795, 796, 854, 855, 856, 857, 1225, 1248,
+            1249, 2183, 2184, 2185, 2186, 2187, 2190, 2191, 2192, 2196, 2199, 2206,
+            2207, 2208, 2727, 2923, 2924, 3532, 3533, 3655, 3717, 3825, 3826, 3827,
+            4252, 4386, 4387, 4677, 5278, 5279, 5280, 6961, 7010, 7543, 7650, 7651,
+            7655, 7657, 7658, 7660, 7662, 7664, 8075, 8224, 8225, 13605, 13610, 13612,
+            13613, 13616, 13617, 13618, 13619, 13627, 13628, 13775, 13776, 13779, 13780, 13781,
+            13785, 13786, 13787, 13788, 13867, 13868, 14861, 15024, 15053, 16870, 17417, 17925,
+            18344, 18449, 21372, 21375, 21376, 21406, 21407, 21416, 21433, 21437, 21960, 21976,
+            21988, 21989, 21993, 22060, 22089, 22265, 22266, 22689, 22690, 22958, 22964, 22980,
+            22981, 22982, 23134, 23135, 23146, 23150, 23151, 23153, 23155, 23180, 23347, 24001,
+            24066, 24071, 24093, 24235, 24610, 24947, 24980, 24986, 24987, 25391, 25401, 25402,
+            25646, 25647, 25650, 25651, 25694, 26958, 26959, 27673, 27702, 28116, 28118, 28186,
+            28187, 28188, 28194, 28237, 28247, 28253, 28671, 31536, 31544, 32795,
+        },
+        debuff = {
+            21, 82, 87, 93, 94, 96, 101, 114, 141, 156, 171, 196,
+            206, 242, 243, 245, 247, 250, 266, 425, 439, 449, 467, 470,
+            502, 505, 514, 515, 516, 517, 770, 828, 877, 883, 886, 922,
+            975, 1366, 1403, 1449, 1763, 1987, 2169, 2174, 2177, 2188, 2193, 2200,
+            2214, 2275, 2276, 2277, 2278, 2279, 2286, 2287, 2445, 2446, 2624, 2723,
+            2763, 2765, 2766, 2767, 2768, 2778, 2921, 3127, 3200, 3601, 3719, 3761,
+            3819, 3823, 3824, 4807, 5935, 7649, 7654, 7659, 13606, 13611, 13769, 13770,
+            13777, 13778, 16498, 16576, 17339, 18136, 18146, 18147, 18380, 18388, 18390, 18396,
+            18420, 19979, 20019, 20933, 20936, 21374, 21397, 21398, 21399, 21400, 21402, 21403,
+            21404, 21434, 21475, 21557, 21977, 21990, 22013, 22039, 22253, 22532, 22548, 22627,
+            22975, 22995, 23353, 23357, 23358, 23360, 23361, 23523, 23524, 23642, 23956, 23958,
+            23959, 23962, 24239, 24543, 24544, 24583, 24586, 24633, 24634, 24953, 25980, 26454,
+            26471, 26472, 26512, 26932, 26963, 26964, 26965, 26966, 26977, 27030, 27219, 27631,
+            27632, 28232, 28239, 28250, 28252, 28256, 28257, 28585, 32646, 32647,
+        },
+    }
+    for kind, ids in pairs(reviewed) do
+        for _, id in ipairs(ids) do
+            local effect = library.buffs[id]
+            effect.previousKind = effect.kind
+            effect.kindVersion = reviewVersion
+            effect.kind = kind
+        end
+    end
+
+    -- 从状态追踪补入的效果沿用效果 ID，不推断所属天赋或技能；带来源标签的四项已在旧目录中。
+    library.trackingEffects = {
+        [95] = { name = "魔法盾", kind = "buff" },
+        [523] = { name = "睡眠", kind = "debuff" },
+        [771] = { name = "魅惑", kind = "debuff" },
+        [772] = { name = "负面情绪", kind = "debuff" },
+        [777] = { name = "不谐和音", kind = "debuff" },
+        [815] = { name = "无法攻击", kind = "buff" },
+        [870] = { name = "杀气", kind = "buff" },
+        [2408] = { name = "塔雷隐身", kind = "buff" },
+        [2458] = { name = "束缚", kind = "debuff" },
+        [2596] = { name = "大地之气", kind = "buff" },
+        [2611] = { name = "防守反击", kind = "buff" },
+        [2622] = { name = "破甲之力", kind = "buff" },
+        [2956] = { name = "睿明祝福（2级）", kind = "buff" },
+        [3636] = { name = "女神的庇护", kind = "buff" },
+        [3672] = { name = "免疫束缚", kind = "buff" },
+        [4622] = { name = "滑翔翼整备中", kind = "debuff" },
+        [4693] = { name = "减速", kind = "debuff" },
+        [4843] = { name = "束缚", kind = "debuff" },
+        [4848] = { name = "寂静之海守护者的隐身", kind = "buff" },
+        [6851] = { name = "天使领域", kind = "buff" },
+        [7661] = { name = "睿明祝福（3级）", kind = "buff" },
+        [7743] = { name = "不规则海风", kind = "debuff" },
+        [15067] = { name = "魔像无敌", kind = "buff" },
+        [17326] = { name = "杀气爆发", kind = "buff" },
+        [17379] = { name = "救赎的灵魂", kind = "debuff" },
+        [18478] = { name = "免疫石化", kind = "buff" },
+        [19037] = { name = "可使用魔法阵瞬移", kind = "buff", detectionSource = "special_rule", previousKind = "unknown" },
+        [20111] = { name = "女神的庇护", kind = "buff" },
+        [20121] = { name = "翅膀整备中", kind = "debuff" },
+        [20821] = { name = "放出的力量", kind = "buff" },
+        [20825] = { name = "眩晕", kind = "debuff" },
+        [21055] = { name = "Flamefeather's Charge Effects", kind = "unknown" },
+        [21573] = { name = "比塔利斯之翼", kind = "buff" },
+        [21641] = { name = "伊贝因的妖精翅膀", kind = "buff" },
+        [21647] = { name = "隐身飞行", kind = "buff" },
+        [21783] = { name = "隐身移动", kind = "buff" },
+        [21994] = { name = "负面情绪", kind = "debuff" },
+        [21995] = { name = "掉以轻心", kind = "debuff" },
+        [21999] = { name = "毒", kind = "debuff" },
+        [22006] = { name = "防御精通", kind = "buff" },
+        [22078] = { name = "凯斯博休息中", kind = "debuff" },
+        [22113] = { name = "救赎之手（8阶段）", kind = "buff" },
+        [22215] = { name = "流血", kind = "debuff" },
+        [22216] = { name = "失明", kind = "debuff" },
+        [22217] = { name = "冰冻中", kind = "debuff" },
+        [22254] = { name = "红龙的强韧", kind = "buff" },
+        [22517] = { name = "触电", kind = "debuff" },
+        [22539] = { name = "免疫霜冻之径", kind = "buff" },
+        [22550] = { name = "免疫地狱长枪", kind = "buff" },
+        [22900] = { name = "僵直", kind = "debuff" },
+        [22968] = { name = "霸气", kind = "buff" },
+        [22969] = { name = "霸气（隐藏计时）", kind = "debuff", detectionSource = "hidden", previousKind = "unknown" },
+        [22977] = { name = "恶魔之剑", kind = "debuff" },
+        [23061] = { name = "石化", kind = "debuff" },
+        [23066] = { name = "解除装备（左手）", kind = "debuff" },
+        [23082] = { name = "灰色翅膀：天空的帝王", kind = "buff" },
+        [23086] = { name = "无法锁定目标", kind = "buff" },
+        [23087] = { name = "无法锁定目标，限制飞行", kind = "debuff" },
+        [23424] = { name = "强韧精神", kind = "buff" },
+        [23654] = { name = "解除装备（左手）", kind = "debuff" },
+        [23824] = { name = "第二个纹章", kind = "buff" },
+        [23825] = { name = "第三个纹章", kind = "buff" },
+        [23834] = { name = "艾蓝休息期间", kind = "debuff" },
+        [24088] = { name = "复仇刃铠：烈焰爆炸", kind = "unknown" },
+        [24237] = { name = "毒：波涛", kind = "debuff" },
+        [25503] = { name = "黑龙力量之盾", kind = "buff" },
+        [25670] = { name = "不谐和音", kind = "debuff" },
+        [25850] = { name = "可前往魔法阵：烈焰", kind = "buff", detectionSource = "special_rule", previousKind = "unknown" },
+        [25851] = { name = "可前往魔法阵：地哮", kind = "buff", detectionSource = "special_rule", previousKind = "unknown" },
+        [25875] = { name = "光辉祷言：生命", kind = "buff" },
+        [26547] = { name = "不谐和音", kind = "debuff" },
+        [27032] = { name = "摩耳甫斯的后裔", kind = "buff" },
+        [27124] = { name = "石化", kind = "debuff" },
+        [27309] = { name = "宿主", kind = "debuff" },
+        [28248] = { name = "恐惧耳语：磐石", kind = "unknown" },
+        [28304] = { name = "感染", kind = "debuff" },
+        [28598] = { name = "无法锁定目标", kind = "buff" },
+        [28599] = { name = "南瓜休息中", kind = "debuff" },
+        [28677] = { name = "减速", kind = "debuff" },
+        [28701] = { name = "减速", kind = "debuff" },
+        [28860] = { name = "屏息的杀气", kind = "buff" },
+        [28861] = { name = "烟飨的杀气", kind = "buff" },
+        [29214] = { name = "진폭 당겨짐 체크용", kind = "unknown" },
+        [29304] = { name = "恐惧", kind = "debuff" },
+        [29645] = { name = "腐蚀：磐石", kind = "debuff" },
+        [29667] = { name = "沉默", kind = "debuff" },
+        [29668] = { name = "沉默", kind = "debuff" },
+        [31837] = { name = "解除装备（左手）", kind = "debuff" },
+        [32653] = { name = "抑制无敌", kind = "debuff" },
+        [8000279] = { name = "滑翔翼整备中", kind = "debuff" },
+        [8000540] = { name = "Guardian's Eyes", kind = "buff" },
+        [8000547] = { name = "凯斯博休息中", kind = "debuff" },
+        [9001331] = { name = "钢铁之躯", kind = "buff" },
+        [9001891] = { name = "Fatal Wound Immunity", kind = "buff" },
+        [9001923] = { name = "无敌飞行", kind = "buff" },
+    }
+    for _, effect in pairs(library.trackingEffects) do
+        if effect.previousKind then
+            effect.kindVersion = reviewVersion
+        else
+            effect.introducedVersion = reviewVersion
+        end
+    end
 end
 
 do

@@ -228,13 +228,16 @@ function F:_ReleaseAnalytics()
     return true
 end
 
-function F:_AcquireRelation()
-    if self.relationHeld == true then return true end
+function F:_AcquireRelation(scope)
+    local settings = self.State and self.State.settings
+    local kindOnly = scope == "self" and settings ~= nil and settings.trackDamage == false and settings.trackHealing == false
+    if self.relationHeld and self.relationKindOnly == kindOnly then return true end
     local relation = Relation()
     if type(relation) ~= "table" or type(relation.AcquireConsumer) ~= "function" then return false, "combat relation unavailable" end
-    local ok, err = relation:AcquireConsumer("dps", { purpose = "dps" })
+    local ok, err = relation:AcquireConsumer("dps", { purpose = "dps", kindOnly = kindOnly })
     if ok ~= true then return false, err end
     self.relationHeld = true
+    self.relationKindOnly = kindOnly
     return true
 end
 
@@ -275,12 +278,14 @@ function F:ReconcileDemand(before, after, context)
             local d = Domain()
             if type(d) == "table" and type(d.ResetTransient) == "function" then d:ResetTransient("dps_enable") end
         end
-        local relationOk, relationErr = self:_AcquireRelation()
+        local relationOk, relationErr = self:_AcquireRelation(Analytics():GetCollectionScope())
         if relationOk ~= true then return false, relationErr end
         local relationSubOk, relationSubErr = self:_SubscribeRelationEvents()
         if relationSubOk ~= true then return false, relationSubErr end
         local analyticsOk, analyticsErr = self:_AcquireAnalytics()
         if analyticsOk ~= true then return false, analyticsErr end
+        -- 首次统计租约装入角色已保存的采集范围。
+        return self:_AcquireRelation(Analytics():GetCollectionScope())
     elseif beforeCount > 0 and afterCount <= 0 then
         local analyticsOk, analyticsErr = self:_ReleaseAnalytics()
         if analyticsOk ~= true then return false, analyticsErr end
@@ -371,13 +376,20 @@ function F:SetTrackingEnabled(category, enabled)
     if loaded ~= true then return false, loadErr end
     if self:GetSettings()[key] == (enabled == true) then return true end
     local analytics = Analytics()
+    local function RefreshTracking(reason)
+        if self.relationHeld then
+            local ok, err = self:_AcquireRelation(analytics:GetCollectionScope())
+            if not ok then return false, err end
+        end
+        return analytics:RefreshStatisticsConsumers(reason)
+    end
     trackingPolicyChanging = true
     local ok, err = self:MutateStore(function()
         self:GetSettings()[key] = enabled == true
-        return analytics:RefreshStatisticsConsumers("tracking:" .. category)
+        return RefreshTracking("tracking:" .. category)
     end, 300, "dps_tracking_" .. category)
     if ok ~= true then
-        local restored, restoreErr = analytics:RefreshStatisticsConsumers("tracking_rollback:" .. category)
+        local restored, restoreErr = RefreshTracking("tracking_rollback:" .. category)
         trackingPolicyChanging = false
         if restored ~= true then return false, tostring(err) .. "; tracking rollback: " .. tostring(restoreErr) end
         return false, err
@@ -459,8 +471,8 @@ function F:SchedulePendingReplay(reason)
         and S.Scheduler.AddHighFrequencyOneShot or S.Scheduler.AddOneShot
     local ok = addOneShot(S.Scheduler,self.pendingReplayToken,delayMs,function()
         F.pendingReplayScheduled = false
-        local replayOk = d:ReplayPending(reason or "evidence")
-        if replayOk == true then F:ScheduleProjectionPublish() end
+        local replayOk, _, _, _, changed = d:ReplayPending(reason or "evidence")
+        if replayOk == true and changed ~= false then F:ScheduleProjectionPublish() end
         return replayOk
     end, self, "P1", 2)
     if ok ~= true then self.pendingReplayScheduled = false end
@@ -565,7 +577,7 @@ function F:GetActorDetail(request)
     -- 伤害筛选影响金额，技能的玩家击杀始终覆盖当前统计期；缺技能单列，不借伤害技能猜归属。
     local analytics=Analytics()
     local scores=analytics and analytics:GetMetricProjection("kills",{actorKey=request.actorKey,
-        actorName=(detail.actor and detail.actor.name) or request.actorName}) or {}
+        actorName=(detail.actor and detail.actor.name) or request.actorName,killTargetSkillKey=request.killTargetSkillKey}) or {}
     detail.killSkills=scores.skills or {};detail.killRevision=scores.dataRevision or 0
     detail.honorAssistedKills=tonumber(scores.honorAssistedKills) or 0
     detail.skillKillsAvailable=scores.statsAvailable==true
@@ -601,16 +613,33 @@ function F:GetProjection(request)
     local runtime = S.FeatureRuntime and S.FeatureRuntime:GetSnapshot(self.Id) or nil
     local d = Domain()
     local bus = Bus()
-    local busHealth = type(bus) == "table" and type(bus.GetHealth) == "function" and bus:GetHealth() or nil
+    local scope = self.analyticsHeld == true and Analytics():GetCollectionScope() or "none"
+    local coverage = "INACTIVE"
+    if scope == "self" then
+        coverage = "SELF_ONLY"
+    elseif type(bus) == "table" then
+        if request.liveHealth == true and type(bus.GetCoverageState) == "function" then
+            coverage = tostring(bus:GetCoverageState() or coverage)
+        elseif type(bus.GetHealth) == "function" then
+            local busHealth = bus:GetHealth()
+            coverage = type(busHealth) == "table" and tostring(busHealth.coverageState or coverage) or coverage
+        end
+    end
+    local health
+    if request.liveHealth == true and type(d) == "table" and type(d.GetLiveHealth) == "function" then
+        health = d:GetLiveHealth()
+    else
+        health = S.Utils.DeepCopy(self:GetHealth())
+    end
     local projection = type(d) == "table" and type(d.GetProjection) == "function" and d:GetProjection(request) or nil
     return {
         enabled = runtime ~= nil and runtime.enabled == true or false,
         settings = S.Utils.DeepCopy(self:GetSettings()),
         bossNames = self:GetBossNames(),
-        coverageState = self.analyticsHeld and Analytics():GetCollectionScope()=="self" and "SELF_ONLY" or (type(busHealth) == "table" and tostring(busHealth.coverageState or "INACTIVE") or "INACTIVE"),
-        busScope = self.analyticsHeld == true and Analytics():GetCollectionScope() or "none",
+        coverageState = coverage,
+        busScope = scope,
         projection = projection,
-        health = S.Utils.DeepCopy(self:GetHealth()),
+        health = health,
     }
 end
 
@@ -620,20 +649,25 @@ end
 
 -- 总览是只读组合投影，不新建累计表或 Native Consumer。按精确名字/世界保守连接。
 -- PVP/PVE 与模式未定的伤害、承伤相加；共享治疗只取一次，击杀/死亡来自同一采集期。
-function F:GetCombatOverview()
+function F:GetCombatOverview(forRanking)
     local d,a=Domain(),Analytics()
     if not d or not a then return {rows={},revision="unavailable",statsAvailable=false,assistsAvailable=false} end
+    local useCandidates=forRanking==true and type(d.GetOverviewCandidates)=="function"
+    local canReuse=useCandidates or self.combatOverviewOrdered==true
     -- 先读现有指标版本和开关标量，缓存命中前不得构建/排序击杀列表；缺轻量契约的宿主仍走原投影路径。
     local metric=type(a.GetMetric)=="function" and a:GetMetric("kills") or nil
     local analyticsFeature=S.Features and S.Features.CombatAnalytics
     local countKey=analyticsFeature and type(analyticsFeature.GetStatisticsCountKey)=="function" and analyticsFeature:GetStatisticsCountKey() or "kills"
     if metric and metric.state and analyticsFeature and type(analyticsFeature.IsMetricPreferenceEnabled)=="function" then
         local quickToken=tostring(S.Generation)..":"..tostring(d.revision)..":"..tostring(tonumber(metric.state.revision) or 0)..":"..a:GetCollectionScope()..":"..tostring(analyticsFeature:IsMetricPreferenceEnabled("kills"))..":"..countKey
-        if self.combatOverviewToken==quickToken then return self.combatOverview end
+        if canReuse and self.combatOverviewToken==quickToken then return self.combatOverview end
     end
     local scores=a:GetMetricProjection("kills",{valueKey="kills",includeZero=true,limit=512}) or {}
     local token=tostring(S.Generation)..":"..tostring(d.revision)..":"..tostring(scores.dataRevision)..":"..a:GetCollectionScope()..":"..tostring(scores.statsAvailable)..":"..countKey
-    if self.combatOverviewToken==token then return self.combatOverview end
+    if canReuse and self.combatOverviewToken==token then return self.combatOverview end
+    local candidates=useCandidates and d:GetOverviewCandidates() or nil
+    local names=candidates and {} or nil
+    local hasNameTie=false
     local byKey,rows={},{}
     local function Touch(key,name,side)
         key=string.lower(tostring(key or ""));if key=="" then return nil end
@@ -643,15 +677,25 @@ function F:GetCombatOverview()
                 assistsAvailable=false,statsAvailable=scores.statsAvailable==true,side=side or "unknown",modeSides={},modeValues={}}
             row.self=a:IsSelfActor(row.name);byKey[key]=row;rows[#rows+1]=row
             row.countAvailable=countKey=="kills"
+            if names then
+                if names[row.name] then hasNameTie=true end
+                names[row.name]=true
+            end
         elseif side and row.side~=side then row.side="unknown" end
         return row
     end
-    local unresolved
+    local unresolved=candidates and candidates.unresolved
     for _,mode in ipairs({"PVP","PVE"}) do
-        local p=d:GetProjection({mode=mode,metric="damage",displayRows=512,includeZero=true,overview=true})
-        unresolved=unresolved or p.unresolved
+        local sides
+        if candidates then
+            sides=candidates[mode]
+        else
+            local p=d:GetProjection({mode=mode,metric="damage",displayRows=512,includeZero=true,overview=true})
+            sides=p.sides
+            unresolved=unresolved or p.unresolved
+        end
         for _,side in ipairs({"friendly","enemy","unknown"}) do
-            for _,source in ipairs(p.sides[side].rows or {}) do
+            for _,source in ipairs(sides[side].rows or {}) do
                 local row=Touch(source.key,source.name,side)
                 row.damage=row.damage+(tonumber(source.damage) or 0);row.taken=row.taken+(tonumber(source.taken) or 0)
                 row.heal=math.max(row.heal,tonumber(source.heal) or 0)
@@ -692,7 +736,10 @@ function F:GetCombatOverview()
             row.countAvailable=countKey=="kills" or (row.self and source[countKey]~=nil)
         end
     end
+    -- 同显示名的独立角色会落在页面比较器的相等分支，使用原有输入次序保留并列行表现。
+    if hasNameTie then return self:GetCombatOverview() end
     self.combatOverviewToken=token
+    self.combatOverviewOrdered=not useCandidates
     self.combatOverview={rows=rows,revision=token,statsAvailable=scores.statsAvailable==true,assistsAvailable=false}
     return self.combatOverview
 end

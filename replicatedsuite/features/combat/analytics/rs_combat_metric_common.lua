@@ -59,6 +59,15 @@ function M:QueueEach(queue, callback)
         if row ~= nil then callback(row, index) end
     end
 end
+-- 查到首个匹配就停止；容量满后的淘汰不能为了找一个队首遍历全部历史。
+function M:QueueFind(queue, predicate)
+    if type(queue) ~= "table" or type(predicate) ~= "function" then return nil end
+    for index = math.max(1, tonumber(queue.head) or 1), math.max(0, tonumber(queue.tail) or 0) do
+        local row = queue.rows[index]
+        if row ~= nil and predicate(row) then return row end
+    end
+    return nil
+end
 function M:QueuePruneBefore(queue, cutoff, onRemove)
     if type(queue) ~= "table" then return 0 end
     local removed = 0
@@ -144,7 +153,9 @@ function M:MapRows(map, limit, valueName)
     for key, value in pairs(type(map) == "table" and map or {}) do
         rows[#rows + 1] = { key = key, name = key, value = tonumber(value) or 0, [valueName or "count"] = tonumber(value) or 0 }
     end
-    table.sort(rows, function(a, b) if a.value ~= b.value then return a.value > b.value end return tostring(a.name) < tostring(b.name) end)
+    if #rows>1 then
+        table.sort(rows, function(a, b) if a.value ~= b.value then return a.value > b.value end return tostring(a.name) < tostring(b.name) end)
+    end
     local max = math.max(0, tonumber(limit) or #rows)
     while #rows > max do rows[#rows] = nil end
     return rows
@@ -161,7 +172,9 @@ function M:RankActors(state, valueKey, limit, options)
             rows[#rows + 1] = row
         end
     end
-    table.sort(rows, function(a, b) if a.value ~= b.value then return a.value > b.value end return tostring(a.name) < tostring(b.name) end)
+    if #rows>1 then
+        table.sort(rows, function(a, b) if a.value ~= b.value then return a.value > b.value end return tostring(a.name) < tostring(b.name) end)
+    end
     local max = math.max(0, tonumber(limit) or #rows)
     while #rows > max do rows[#rows] = nil end
     for i, row in ipairs(rows) do row.rank = i end

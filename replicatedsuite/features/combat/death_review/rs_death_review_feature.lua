@@ -38,7 +38,8 @@ function F:_AcquireAuraIfNeeded()
     -- 只在功能启用且状态采集开关打开时持有事件；扫描仍交统一调度合并。
     if S.Events and type(S.Events.SubscribeOptional) == "function" then
         for _, event in ipairs({ "BUFF_UPDATE", "DEBUFF_UPDATE" }) do
-            S.Events:SubscribeOptional(event, self, function()
+            S.Events:SubscribeOptional(event, self, function(_,action,target)
+                if target == "mate" or target == "slave" then return true end
                 if F.enabled and F.auraConsumerHeld then return F.Authority:RequestDebuffSample(nil, true) end
                 return true
             end)
@@ -66,6 +67,8 @@ function F:_SubscribeCombat()
     if type(bus) ~= "table" or type(bus.Subscribe) ~= "function" then return false, "combat event bus unavailable" end
     local ok, err = bus:Subscribe(self, function(_, fact) F.Authority:OnCombatFact(fact) end, { scope = "self" })
     if ok ~= true then return false, err end
+    -- 死亡通知始终投递；可筛选的四类事实中，回顾只记录伤害。
+    if type(bus.SetFactInterest) == "function" then bus:SetFactInterest(self,{damage=true},{targetKindOnly=true}) end
     self.busSubscribed = true
     return true
 end
@@ -276,7 +279,7 @@ function F:DescribeDiagnosticDetail()
         authority = S.Utils.DeepCopy(authority:GetHealth()),
         lastDeathNoticeAt = authority.lastDeathNoticeAt,
         pendingDeath = S.Utils.DeepCopy(authority.pendingDeath),
-        incoming = S.Utils.DeepCopy(authority.incoming),
+        incoming = authority:GetIncomingSnapshot(),
         latestSummary = S.Utils.DeepCopy(meta),
         latestCachedRecord = S.Utils.DeepCopy(record),
         latestRecordAvailable = record ~= nil,

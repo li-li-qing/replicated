@@ -344,22 +344,11 @@ local function ResolveAutoRole(feature)
     return role,key,({tank="坦克",healer="治疗",dealer="输出",ranged="远程输出",none="未标记"})[row.role] or "未标记",nil
 end
 local function FindPlayerRoleSlot()
-    local roster=TeamRosterV3(); if type(roster)~="table" or type(roster.GetSnapshot)~="function" then return nil,nil,"团队名单不可用" end
-    local ok,name,err=Call("X2Unit:UnitName",rawget(_G,"X2Unit"),"UnitName","player")
-    name=ok==true and tostring(name or "") or ""; if name=="" then return nil,nil,"当前玩家名称不可读："..tostring(err or "unknown") end
-    local wanted=string.lower(name)
-    local snap=roster:GetSnapshot()
-    for _,member in ipairs(type(snap)=="table" and type(snap.members)=="table" and snap.members or {}) do
-        local memberName=string.lower(tostring(member.name or ""))
-        if member.unitToken=="player" or memberName==wanted then -- 共享名单的 player token 已证明本地身份；显示名可能带 @World，不能让显示文本差异阻断已确认槽位。
-            local teamIndex,memberIndex=tonumber(member.teamIndex),tonumber(member.memberIndex)
-            -- TeamRoster 的 player/0/0 仅表示玩家存在，不能拿去 GetRole/SetRole；只接受 >0 的真实槽位，晚到槽位由有界 settle 补齐。
-            -- 只读公共 Snapshot，不另建身份缓存。
-            if teamIndex~=nil and teamIndex>0 and memberIndex~=nil and memberIndex>0 then return teamIndex,memberIndex,nil end
-            return nil,nil,"当前玩家团队槽位尚未就绪"
-        end
-    end
-    return nil,nil,"当前玩家尚未进入团队名单"
+    local roster=TeamRosterV3()
+    if not roster or type(roster.GetPlayerSlot)~="function" then return nil,nil,"团队名单不可用" end
+    local team,member=roster:GetPlayerSlot()
+    if not member then return nil,nil,"当前玩家团队槽位尚未就绪" end
+    return team,member
 end
 local function PublishRoleStatus(feature)
     if S.Events and type(S.Events.Publish)=="function" then S.Events:Publish(feature.UpdateTopic,feature.Authority.revision,"auto_role_status") end -- 事件任务完成后让页面立即显示最新匹配状态；展示层不轮询 Native。
@@ -427,7 +416,7 @@ function TeamTools:AcquireAutoRoleRoster()
     if self.AutoRoleRosterHeld == true then return true end
     local roster = TeamRosterV3()
     if type(roster) ~= "table" or type(roster.AcquireConsumer) ~= "function" then return false, "自动职责团队名单服务不可用" end
-    local ok, err = roster:AcquireConsumer("combat_team_tools:auto_role_roster", { purpose = "combat_team_tools_auto_role" })
+    local ok, err = roster:AcquireConsumer("combat_team_tools:auto_role_roster", { purpose = "combat_team_tools_auto_role", playerSlotOnly = true })
     if ok ~= true then return false, err or "自动职责团队名单获取失败" end
     self.AutoRoleRosterHeld = true
     return true
@@ -454,7 +443,13 @@ function TeamTools:StartAutoRoleObservation()
     S.Events:BindOwner(owner,self.Id)
     local ok1=S.Events:SubscribeOptional("ABILITY_SET_CHANGED",owner,function() TeamTools:ScheduleAutoRole("ability_set",150) end)
     local ok2=S.Events:SubscribeOptional("ABILITY_CHANGED",owner,function() TeamTools:ScheduleAutoRole("ability",150) end)
-    local ok3=type(S.Events.SubscribeInternal)=="function" and S.Events:SubscribeInternal("v3.team_roster.updated",owner,function() TeamTools:ScheduleAutoRole("team_roster",250) end) or false
+    local lastTeam, lastMember = FindPlayerRoleSlot()
+    local ok3=type(S.Events.SubscribeInternal)=="function" and S.Events:SubscribeInternal("v3.team_roster.updated",owner,function()
+        local team, member = FindPlayerRoleSlot()
+        if team == lastTeam and member == lastMember then return end
+        lastTeam, lastMember = team, member
+        TeamTools:ScheduleAutoRole("team_roster",250)
+    end) or false
     if ok1~=true or ok2~=true or ok3~=true then
         if type(S.Events.UnsubscribeOwner)=="function" then S.Events:UnsubscribeOwner(owner) end
         if type(S.Events.UnsubscribeInternalOwner)=="function" then S.Events:UnsubscribeInternalOwner(owner) end

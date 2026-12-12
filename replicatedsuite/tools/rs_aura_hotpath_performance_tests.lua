@@ -61,6 +61,65 @@ local function Snapshot(rows)
 end
 local onlyBuff = { buff = true, debuff = false, hidden = false }
 
+Test('raid Buff ID queries stop at a match without materializing 16 full HUD snapshots', function()
+    local h,S,F,A=Boot(96)
+    local wanted={[30098]=true,[30137]=true}
+    for i,row in ipairs(h.facts.buff) do row.name=nil;row.iconPath=nil end
+    h.facts.buff[1].buff_id=30098
+    for i=1,16 do
+        assert(A:GetSnapshot('team_'..i,{buff=true,debuff=false,buffLimit=96}))
+    end
+    local fullReads=h.reads
+    A:ClearCache();h.reads,h.tipReads=0,0
+    for i=1,16 do
+        local id,coverage=A:FindUnitBuffId('team_'..i,wanted,96,100)
+        assert(id==30098 and coverage.available and coverage.scanned==1 and coverage.count==96)
+    end
+    assert(h.reads==32 and h.tipReads==0)
+    print('RAID_BUFF_FIRST_MATCH candidates=16 buffs=96 fullReads='..fullReads..' idReads='..h.reads)
+    assert(A:FindUnitBuffId('team_1',wanted,96,100)==30098 and h.reads==32)
+    local id,coverage=A:FindUnitBuffId('team_1',{[1096]=true},96,100)
+    assert(id==1096 and coverage.scanned==96 and h.reads==129)
+    local before=h.reads
+    id,coverage=A:FindUnitBuffId('team_1',{[9999]=true},96,100)
+    assert(not id and coverage.complete and coverage.reliable and h.reads==before)
+    local snapshot=assert(A:GetSnapshot('team_1',{buff=true,debuff=false,buffLimit=96}))
+    assert(#snapshot.buff.rows==96 and snapshot.buff.rows[1].data.buff_id==30098)
+    before=h.reads
+    assert(A:FindUnitBuffId('team_1',wanted,96,100)==30098 and h.reads==before)
+    h.facts.buff={}
+    id,coverage=A:FindUnitBuffId('team_1',wanted,96,100,true)
+    assert(not id and coverage.complete and coverage.count==0)
+end)
+
+Test('a raid with no matching Buff checks the last slot on all candidates',function()
+    local h,S,F,A=Boot(96)
+    for _,row in ipairs(h.facts.buff) do row.name=nil;row.iconPath=nil end
+    local wanted={[30098]=true}
+    for i=1,16 do
+        local id,coverage=A:FindUnitBuffId('team_'..i,wanted,96,100)
+        assert(id==nil and coverage.complete and coverage.reliable and coverage.scanned==96)
+    end
+    assert(h.reads==1552 and h.tipReads==0)
+    print('RAID_BUFF_ABSENT candidates=16 buffs=96 idReads='..h.reads)
+    h.now=S.NowMs()+121;h.facts.buff[96].buff_id=30098
+    local id,coverage=A:FindUnitBuffId('team_16',wanted,96,100)
+    assert(id==30098 and coverage.scanned==96)
+end)
+
+Test('ID-only raid checks preserve tooltip-only matches and unknown evidence',function()
+    local h,S,F,A=Boot(2)
+    function S.Api:Call(_,method,token,index)
+        if method=='UnitBuffCount' then return true,2 end
+        if method=='UnitBuffTooltip' and index==2 then return true,{buff_id=30142} end
+        return true,{}
+    end
+    local id,coverage=A:FindUnitBuffId('team_1',{[30142]=true},96,100)
+    assert(id==30142 and coverage.scanned==2)
+    id,coverage=A:FindUnitBuffId('team_1',{[1]=true},96,100)
+    assert(not id and not coverage.reliable)
+end)
+
 Test('192-row scan and normalization use bounded helper instances and unchanged Native budget', function()
     local h, S, F, A = Boot(64)
     local functions, count = {}, 0

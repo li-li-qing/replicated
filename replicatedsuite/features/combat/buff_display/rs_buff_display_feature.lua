@@ -82,8 +82,8 @@ end
 local function Classification() return S.Services and S.Services.StatusClassificationV3 or nil end
 local function Projection() return S.Services and S.Services.ScreenProjectionV3 or nil end
 local function Api() return S.Api or nil end
-local function Publish(event, arg)
-    if S.Events ~= nil and type(S.Events.Publish) == "function" then S.Events:Publish(event, arg) end
+local function Publish(event, ...)
+    if S.Events ~= nil and type(S.Events.Publish) == "function" then S.Events:Publish(event, ...) end
 end
 
 -- 故意从 _G 动态解析客户端全局：RU API 名称未必在加载时可用，文件级捕获 nil 的 X2*/常量会永久关闭调用路径。能力宿主逐次由 S.Api:ResolveCapabilityHost() 解析。
@@ -279,6 +279,28 @@ local function BumpLane(laneKey)
     if lane ~= nil then lane.revision = (tonumber(lane.revision) or 0) + 1 end
 end
 
+local function UpdateAuraLanes(self, scope, settings, index)
+    local lane = self.laneData[scope] or {}
+    local buffs, debuffs = {}, {}
+    local scoped = index[scope]
+    for _, row in ipairs(self.projections[scope] or {}) do
+        local category, displayRow = row.category, row
+        if category == "unknown" and F.HasTrackedStatus(scoped, row.id) then
+            category = F.ResolveTrackedStatusCategory(index, row.id)
+            if category ~= "unknown" then
+                displayRow = {}
+                for key, value in pairs(row) do displayRow[key] = value end
+                displayRow.category, displayRow.effectType = category, category
+                displayRow.effectTypeText = category == "debuff" and "Debuff" or "Buff"
+            end
+        end
+        if category == "buff" and settings.showBuffs ~= false then buffs[#buffs + 1] = displayRow
+        elseif category == "debuff" and settings.showDebuffs ~= false then debuffs[#debuffs + 1] = displayRow end
+    end
+    lane.buffRows, lane.debuffRows = buffs, debuffs
+    self.laneData[scope] = lane
+end
+
 -- 各通道 Tick 处理。
 
 function F:RefreshScope(scope, forceRefresh)
@@ -346,32 +368,7 @@ function F:RefreshScope(scope, forceRefresh)
     self.projections[scope], self.coverage[scope] = rows, coverage
     -- 实时已读事实 -> Feature会话留存。副本去重，永不回写HUD，取消追踪不删除记录。
     if retaining and type(self.ObserveManagementRows)=="function" then self:ObserveManagementRows(scope,rows,coverage,snapshot.at) end
-    -- 头顶渲染器使用的分类行缓存。
-    local lane = self.laneData[scope] or {}
-    lane.buffRows, lane.debuffRows = {}, {}
-    local scopedIndex = type(self.trackedIndex) == "table" and type(self.trackedIndex[scope]) == "table" and self.trackedIndex[scope] or {buff={},debuff={},auto={}}
-    local function AddLane(target, row, category)
-        local copy = {}
-        for key,value in pairs(row) do copy[key]=value end
-        copy.category,copy.effectType=category,category
-        copy.effectTypeText=category=="debuff" and "Debuff" or "Buff"
-        target[#target+1]=copy
-    end
-    for _, row in ipairs(rows) do
-        local id=math.floor(tonumber(row.id) or 0)
-        -- 四列是独立追踪选择，不是正负面分类覆盖。
-        -- 已确定Buff/Debuff只进入自身事实lane；只有尚未分类的状态保留用户指定展示位置。
-        -- 旧保存选择不清除、不迁移，真正分类纠错仍由原classification override负责。
-        if row.category == "debuff" and settings.showDebuffs ~= false then lane.debuffRows[#lane.debuffRows + 1] = row
-        elseif row.category == "buff" and settings.showBuffs ~= false then lane.buffRows[#lane.buffRows + 1] = row end
-        if id>0 and scopedIndex.buff and scopedIndex.buff[id] and row.category=="unknown" and settings.showBuffs ~= false then
-            AddLane(lane.buffRows,row,"buff")
-        end
-        if id>0 and scopedIndex.debuff and scopedIndex.debuff[id] and row.category=="unknown" and settings.showDebuffs ~= false then
-            AddLane(lane.debuffRows,row,"debuff")
-        end
-    end
-    self.laneData[scope] = lane
+    UpdateAuraLanes(self, scope, settings, self.trackedIndex)
     return true
 end
 
@@ -399,17 +396,15 @@ end
 
 -- 追踪是用户设置修改，不是Native Aura修改；立即重标已有有界投影行，让表格追踪列与头顶白名单同次点击响应，禁止额外Aura扫描。
 function F:SyncTrackedProjectionFlags()
-    local index = self.trackedIndex or self:BuildTrackedIndex(Settings())
+    local settings = Settings()
+    local index = self:BuildTrackedIndex(settings)
     for _, scope in ipairs({ "player", "target" }) do
-        local scoped = type(index[scope]) == "table" and index[scope] or index
         for _, row in ipairs(self.projections[scope] or {}) do
-            local id = math.floor(tonumber(row.id) or 0)
-            local tracked = id > 0 and ((type(scoped.buff)=="table" and scoped.buff[id]==true)
-                or (type(scoped.debuff)=="table" and scoped.debuff[id]==true)
-                or (type(scoped.auto)=="table" and scoped.auto[id]==true))
+            local tracked = F.HasTrackedStatus(index[scope], row.id)
             row.tracked = tracked == true
             row.trackedText = tracked == true and "已追踪" or ""
         end
+        UpdateAuraLanes(self, scope, settings, index)
     end
     self.revision = (tonumber(self.revision) or 0) + 1
     Publish("v3.buff_display.updated", "tracked_projection")
@@ -420,14 +415,99 @@ end
 -- 留存的唯一实现位于 rs_buff_display_management.lua；仅管理列表读取历史，HUD不读。
 -- 不保留旧 ApplyFreezeRows 旁路；TOC 在完整加载 Feature 后注册管理命令。
 
-function F:Refresh(reason, forceRefresh)
+local auraHudState, auraHudSettingsRevision = {}, nil
+local EMPTY_AURA_ROWS = {}
+
+local function NextVisibleAura(rows, index, showAll)
+    local row = rows[index]
+    while row and not F.StatusHudRowVisible(row.tracked, row.detectionSource, showAll) do
+        index = index + 1
+        row = rows[index]
+    end
+    return row, index + 1
+end
+
+local AURA_UNCHANGED, AURA_LABELS, AURA_CONTENT = 0, 1, 2
+local function AuraRowChange(previous, current, component, settings)
+    if previous == current or (component and component.enabled == false) then return AURA_UNCHANGED end
+    previous, current = previous or EMPTY_AURA_ROWS, current or EMPTY_AURA_ROWS
+    if #previous == 0 and #current == 0 then return AURA_UNCHANGED end
+    local change = AURA_UNCHANGED
+    local oldIndex, newIndex = 1, 1
+    local showAll = settings.headShowAll == true
+    local showStacks, showTime = settings.headShowStacks ~= false, settings.headShowTime ~= false
+    for i = 1, F.StatusHudIconLimit(component) do
+        local before, after
+        before, oldIndex = NextVisibleAura(previous, oldIndex, showAll)
+        after, newIndex = NextVisibleAura(current, newIndex, showAll)
+        if before == nil or after == nil then return before == after and change or AURA_CONTENT end
+        if before.id ~= after.id or before.iconPath ~= after.iconPath or before.detectionSource ~= after.detectionSource then
+            return AURA_CONTENT
+        end
+        -- 先发现文字变化后仍须检查后续槽位；同一采样里可能还有短状态插入或顺序变化。
+        if (showStacks and before.stack ~= after.stack) or (showTime and before.timeText ~= after.timeText) then
+            change = AURA_LABELS
+        end
+    end
+    return change
+end
+
+local function SameAuraLoadoutItem(previous, current)
+    if previous == current then return true end
+    return previous ~= nil and current ~= nil and previous.icon == current.icon
+        and previous.gradeIconPath == current.gradeIconPath and previous.source == current.source
+        and previous.name == current.name and previous.buffId == current.buffId
+end
+
+local function AuraHudChanged(scope, lane)
+    local previous = auraHudState[scope]
+    if previous == nil then previous = {}; auraHudState[scope] = previous end
+    local oldLoadout, loadout = previous.loadout, lane.targetLoadout
+    local settings = ScopeLayout(scope)
+    local components = settings.components
+    local changed = AuraRowChange(previous.buffs, lane.buffRows, components.buffs, settings)
+    if changed ~= AURA_CONTENT then
+        changed = math.max(changed, AuraRowChange(previous.debuffs, lane.debuffRows, components.debuffs, settings))
+    end
+    if (oldLoadout == nil) ~= (loadout == nil) or (loadout and oldLoadout and
+        (not SameAuraLoadoutItem(oldLoadout.weapon, loadout.weapon) or not SameAuraLoadoutItem(oldLoadout.armor, loadout.armor))) then
+        changed = AURA_CONTENT
+    end
+    -- RefreshScope 也供设置入口使用。单独保留上次通知的行，下次采样仍能发现这些变化。
+    previous.buffs, previous.debuffs, previous.loadout = lane.buffRows, lane.debuffRows, loadout
+    return changed
+end
+
+local function RefreshIsCurrent(epoch, generation)
+    return F.eventEpoch == epoch and S.Generation == generation
+        and F.enabled == true and (tonumber(F.consumerCount) or 0) > 0
+end
+
+function F:Refresh(reason, forceRefresh, targetOnly)
     if self.auraHeld ~= true then return false, "buff display aura lease not held" end
-    self:RefreshScope("player",forceRefresh)
+    local epoch, generation = self.eventEpoch, S.Generation
+    if targetOnly ~= true then self:RefreshScope("player",forceRefresh) end
     self:RefreshScope("target",forceRefresh)
     BumpLane("aura")
     self.revision = self.revision + 1
-    Publish("v3.buff_display.updated", tostring(reason or "refresh"))
-    Publish("v3.buff_display.plates.updated", tostring(reason or "refresh"))
+    -- 管理监听者可同步更新任一侧或重开租约；通知返回后才比较当前 HUD。
+    -- 嵌套刷新若已通知相同内容，比较会命中它提交的快照。
+    reason = tostring(reason or "refresh")
+    Publish("v3.buff_display.updated", reason)
+    if self.auraHeld ~= true or not RefreshIsCurrent(epoch, generation) then return true end
+    local revision = SettingsRevision()
+    local playerChanged = AuraHudChanged("player", self.laneData.player)
+    local targetChanged = AuraHudChanged("target", self.laneData.target)
+    local settingsChanged = auraHudSettingsRevision ~= revision
+    auraHudSettingsRevision = revision
+    local change = math.max(playerChanged, targetChanged)
+    if change ~= AURA_UNCHANGED or settingsChanged then
+        local auraScope
+        if not settingsChanged and (playerChanged == AURA_UNCHANGED or targetChanged == AURA_UNCHANGED) then
+            auraScope = playerChanged ~= AURA_UNCHANGED and "player" or "target"
+        end
+        Publish("v3.buff_display.plates.updated", reason, auraScope, not settingsChanged and change == AURA_LABELS)
+    end
     return true
 end
 
@@ -438,10 +518,19 @@ local function ScopeHeadEnabled(scope)
     return false
 end
 
+local function TargetRefreshIsCurrent(epoch, generation, revision)
+    return F.pvpMetrics.targetInvalidations == revision and RefreshIsCurrent(epoch, generation)
+end
+
+local positionSettingsRevision, positionPlayer, positionTarget
+local function NeedsWorldAnchor(scope)
+    if not ScopeHeadEnabled(scope) or not AnyHeadComponent(scope) then return false end
+    -- 固定位置仍消费内容和帧通知，只有需要头顶位置的配置才读取单位投影。
+    local placement = ScopeLayout(scope).placement
+    return placement == nil or (placement.needsHead ~= false and (placement.slots ~= nil or placement.mode ~= "fixed"))
+end
+
 local function ProjectScope(scope)
-    -- 固定屏幕只消费单位内容；不采样头顶 Native 坐标，避免屏外/背面投影否决固定 HUD。
-    local placement=ScopeLayout(scope).placement or {}
-    if placement.needsHead==false or (placement.slots==nil and placement.mode=="fixed")then return false end
     local projection = Projection()
     if type(projection) ~= "table" or type(projection.ProjectUnit) ~= "function" then
         local lane = F.laneData[scope] or {}
@@ -469,9 +558,13 @@ end
 
 function F:PositionTick()
     if (tonumber(self.consumerCount) or 0) <= 0 then return true end
-    for _, scope in ipairs(HUD_SCOPES) do
-        if ScopeHeadEnabled(scope) and AnyHeadComponent(scope) then ProjectScope(scope) end
+    local revision = SettingsRevision()
+    if positionSettingsRevision ~= revision then
+        positionPlayer, positionTarget = NeedsWorldAnchor("player"), NeedsWorldAnchor("target")
+        positionSettingsRevision = revision
     end
+    if positionPlayer then ProjectScope("player") end
+    if positionTarget then ProjectScope("target") end
     -- raw屏幕视口由同一Service提供，不再用插件logical尺寸裁剪raw投影。
     -- 有限缓存仅减少视口getter；分辨率变更最多等待250ms，位置本身从不缓存/插值。
     local now = S.NowMs and S.NowMs() or 0
@@ -593,7 +686,7 @@ function F:RefreshTargetAliasIdentity(reason)
     self.laneData.target = lane
     if changed then
         BumpLane("metadata") -- 仅复用内容 revision；不触发 Metadata Native 读取。
-        Publish("v3.buff_display.plates.updated", tostring(reason or "target_alias"))
+        Publish("v3.buff_display.plates.updated", tostring(reason or "target_alias"), "target")
     end
     Publish("v3.buff_display.target_alias", tostring(reason or "target_alias"))
     return true, name
@@ -680,7 +773,7 @@ end
 
 -- X2Unit 是装分 Authority；格式解析统一收敛到 S.Utils.ParseGearScore，避免状态显示与
 -- 团队战备检查各自维护一套地区数字规则。Feature 只负责调用 API 与记录最近诊断。
-local function ReadGearScore(scope, api)
+local function ReadGearScore(scope)
     local dia = F.EquipmentDiagnostics
     if dia ~= nil then
         dia.gearScoreReads = (tonumber(dia.gearScoreReads) or 0) + 1
@@ -688,6 +781,7 @@ local function ReadGearScore(scope, api)
         dia.gearScoreLastAt = math.max(0, tonumber(S.NowMs and S.NowMs()) or 0)
         dia.gearScoreLastError = nil
     end
+    local api = Api()
     if api == nil or type(api.CallCapability) ~= "function" or X2Unit == nil then
         if dia ~= nil then
             dia.gearScoreErrors = (tonumber(dia.gearScoreErrors) or 0) + 1
@@ -721,6 +815,29 @@ local function ReadGearScore(scope, api)
     return value
 end
 
+local function UpdateGearScore(lane, scope, due, epoch, generation)
+    -- 装分 nil/0/异常时清旧值，不能将自身值复制给目标。
+    local score = nil
+    if ComponentEnabled("gearScore", scope) then
+        if not due then return false end
+        local previousLane = F.laneData[scope]
+        score = ReadGearScore(scope)
+        if not RefreshIsCurrent(epoch, generation) or F.laneData[scope] ~= previousLane then return false end
+    end
+    if lane.gearScore == score then return false end
+    lane.gearScore = score
+    return true
+end
+
+local function RefreshTargetGearScore()
+    if Settings().headEnabled == false or not ScopeHeadEnabled("target") then return end
+    -- 目标切换已清空原目标的缓存。补采只读新目标装分，并保留周期读的时点。
+    if UpdateGearScore(F.laneData.target, "target", true, F.eventEpoch, S.Generation) then
+        BumpLane("equipment")
+        Publish("v3.buff_display.plates.updated", "equipment", "target")
+    end
+end
+
 local function ReadClass(scope)
     local api = Api()
     if api == nil or type(api.CallCapability) ~= "function" then return nil end
@@ -743,11 +860,11 @@ local function ReadClass(scope)
     return { name = tostring(localized), key = key, icon = icon }
 end
 
-function F:MetadataTick()
+function F:MetadataTick(onlyScope)
     if (tonumber(self.consumerCount) or 0) <= 0 then return true end
     local changed = false
-    for _, scope in ipairs({ "player", "target" }) do
-        if ScopeHeadEnabled(scope) and ComponentEnabled("class", scope) then
+    for _, scope in ipairs(HUD_SCOPES) do
+        if (onlyScope == nil or scope == onlyScope) and ScopeHeadEnabled(scope) and ComponentEnabled("class", scope) then
             local lane = self.laneData[scope] or {}
             -- UNIT-SCOPE 门槛：职业模板是玩家元数据，NPC/UNKNOWN 目标必须拒绝，不能把自身职业显示在其他单位头顶。
             local value = nil
@@ -764,7 +881,7 @@ function F:MetadataTick()
         end
     end
     BumpLane("metadata")
-    if changed == true then Publish("v3.buff_display.plates.updated", "metadata") end
+    if changed then Publish("v3.buff_display.plates.updated", "metadata", onlyScope) end
     return true
 end
 
@@ -849,7 +966,8 @@ local function SameEquipmentItem(left, right)
 end
 
 function F:EquipmentTick(onlyFast, forceGearScoreScope)
-    if (tonumber(self.consumerCount) or 0) <= 0 then return true end
+    local epoch, generation = self.eventEpoch, S.Generation
+    if not RefreshIsCurrent(epoch, generation) then return true end
     -- 自己装备与装分分频，不改GetEquipped Authority；显式完整刷新仍可立即读装分。
     -- 无效装备读取仍清旧图，不把旧武器当作当前真相。周期/合并事件只执行有界快项。
     local now = S.NowMs and S.NowMs() or 0
@@ -862,39 +980,39 @@ function F:EquipmentTick(onlyFast, forceGearScoreScope)
     local dia = F.EquipmentDiagnostics
     if dia ~= nil then
         dia.laneTicks = (tonumber(dia.laneTicks) or 0) + 1
-        dia.lastTickAt = S.NowMs and S.NowMs() or 0
+        dia.lastTickAt = now
     end
     local changed = false
-    local api = Api()
     for _, scope in ipairs({ "player", "target" }) do
         if ScopeHeadEnabled(scope) then
-            local lane = self.laneData[scope] or {}
+            local previousLane = self.laneData[scope]
+            local lane = previousLane or {}
+            local scopeChanged = false
             -- RU GetEquippedItemTooltipInfo 会返回自身装备，目标缓存必须清掉。GetEquippedItemInfo/GetEquippedItemTooltipText 也不允许作为替代。
             if scope ~= "player" then
                 for _, key in ipairs({ "mainHand", "offHand", "ranged", "wings" }) do
-                    if lane[key] ~= nil then lane[key], changed = nil, true end
+                    if lane[key] ~= nil then lane[key], scopeChanged = nil, true end
                 end
             end
             -- gearScore 按 player/target token 直接读取并解析千分位；class 保留 PLAYER gate，图标仍只读 player。
-            -- 装分 nil/0/异常时清旧值，不能将自身值复制给目标。
-            local scopeScoreDue = scoresDue or forceGearScoreScope == scope
-            if ComponentEnabled("gearScore", scope) and scopeScoreDue then
-                local score = ReadGearScore(scope, api)
-                if lane.gearScore ~= score then lane.gearScore, changed = score, true end
-            elseif not ComponentEnabled("gearScore", scope) and lane.gearScore ~= nil then
-                lane.gearScore, changed = nil, true
-            end
+            if UpdateGearScore(lane, scope, scoresDue or forceGearScoreScope == scope, epoch, generation) then scopeChanged = true end
+            if not RefreshIsCurrent(epoch, generation) then return true end
             -- 武器/滑翔翼图标仅限 player。品质覆盖与图标来自同一 tooltip，不增加 Native 读取；也必须比较品质，不能因基础图标未变漏掉品质变化。
             if scope == "player" then
                 for _, key in ipairs({ "mainHand", "offHand", "ranged", "wings" }) do
                     if ComponentEnabled(key, scope) then
                         local slotId = EQUIPMENT_SLOTS[key]()
                         local item = ReadEquippedIcon(slotId, scope)
-                        if not SameEquipmentItem(lane[key], item) then lane[key], changed = item, true end
+                        if not RefreshIsCurrent(epoch, generation) then return true end
+                        if not SameEquipmentItem(lane[key], item) then lane[key], scopeChanged = item, true end
                     end
                 end
             end
-            self.laneData[scope] = lane
+            -- 原生读取中切换目标会更换目标 lane，禁止把旧表重新挂回。
+            if self.laneData[scope] == previousLane then
+                self.laneData[scope] = lane
+                changed = scopeChanged or changed
+            end
         end
     end
     BumpLane("equipment")
@@ -902,12 +1020,12 @@ function F:EquipmentTick(onlyFast, forceGearScoreScope)
     return true
 end
 
-function F:CastTick()
+function F:CastTick(onlyScope)
     if (tonumber(self.consumerCount) or 0) <= 0 then return true end
     local casting = Casting()
     local changed = false
-    for _, scope in ipairs({ "player", "target" }) do
-        if ScopeHeadEnabled(scope) and ComponentEnabled("castBar", scope) then
+    for _, scope in ipairs(HUD_SCOPES) do
+        if (onlyScope == nil or scope == onlyScope) and ScopeHeadEnabled(scope) and ComponentEnabled("castBar", scope) then
             local lane = self.laneData[scope] or {}
             local cast = type(casting) == "table" and type(casting.Get) == "function" and casting:Get(scope) or nil
             local old = lane.cast
@@ -919,7 +1037,7 @@ function F:CastTick()
         end
     end
     BumpLane("cast")
-    if changed == true then Publish("v3.buff_display.plates.updated", "cast") end
+    if changed then Publish("v3.buff_display.plates.updated", "cast", onlyScope) end
     return true
 end
 
@@ -1145,13 +1263,13 @@ function F:GetScopeSettingsProjection(scope)
 end
 
 -- 供渲染器使用的头顶投影：启用组件与有界行。
-function F:GetPlatesProjection(scope, settingsProjection)
+function F:GetPlatesProjection(scope, settingsProjection, mode)
     scope = tostring(scope or "player")
     local laneData = self.laneData[scope] or {}
     -- Renderer已取得本次独立scope布局时复用它，
     -- 避免同一内容重建复制两份profile。旧调用不传第二参仍取得独立快照；不缓存单位事实。
     local settings = type(settingsProjection)=="table" and settingsProjection or self:GetScopeSettingsProjection(scope)
-    local plates = self.ProjectPlates(laneData, settings, self.trackedIndex, scope)
+    local plates = self.ProjectPlates(laneData, settings, self.trackedIndex, scope, mode)
     local maxRevision = tonumber(self.cooldownRevision) or 0
     for _, lane in pairs(self.lanes) do maxRevision = math.max(maxRevision, tonumber(lane.revision) or 0) end
     return plates, maxRevision
@@ -1182,8 +1300,8 @@ function F:GetTrackedHeadProjection(scope)
     local maxRows = math.max(1, math.min(4, math.floor(tonumber(buffs.maxRows) or 2)))
     local maxIcons = math.min(64, perRow * maxRows)
     local out = {}
-    for _, row in ipairs(self.projections[scope] or {}) do
-        if row.tracked == true and row.category ~= "debuff" then
+    for _, row in ipairs((self.laneData[scope] or {}).buffRows or {}) do
+        if row.tracked == true then
             local copy = {}
             for key, value in pairs(row) do copy[key] = value end
             out[#out + 1] = copy
@@ -1260,7 +1378,8 @@ function F:_QueueEventRefresh(reason, delayMs)
     local pending = self.pendingEdges
     reason = tostring(reason or "event")
     if reason == "equipment_changed" then pending.equipment, pending.aura = true, true
-    elseif reason == "target_changed" then pending.target, pending.aura = true, true
+    elseif reason == "target_changed" then
+        pending.target = true
     else pending.aura = true end
     if self.pendingSince == nil then self.pendingSince = now end
     self.pvpMetrics.queued = self.pvpMetrics.queued + 1
@@ -1277,26 +1396,34 @@ function F:_QueueEventRefresh(reason, delayMs)
     local add = S.Scheduler.AddHighFrequencyOneShot or S.Scheduler.AddOneShot
     if type(add) ~= "function" then return false, "状态显示事件合并任务不可用" end
     local ok = add(S.Scheduler, self.eventTaskName, delay, function()
-        if F.eventEpoch ~= epoch or S.Generation ~= generation then return true end
+        if not RefreshIsCurrent(epoch, generation) then return true end
         local edges, since = F.pendingEdges, F.pendingSince
         F.pendingEdges, F.pendingSince, F.pendingDue = {}, nil, nil
-        if F.enabled ~= true or (tonumber(F.consumerCount) or 0) <= 0 then return true end
+        local targetRevision = F.pvpMetrics.targetInvalidations
         local at = S.NowMs and S.NowMs() or 0
         F.pvpMetrics.drained = F.pvpMetrics.drained + 1
         F.pvpMetrics.maxQueueAgeMs = math.max(F.pvpMetrics.maxQueueAgeMs, at - (since or at))
-        local settings = Settings()
-        -- 强制刷新只越过共享Aura本次TTL；不改别的消费者缓存策略、不扫描静态库。
-        if edges.aura then F:Refresh("event_batch", true) end
-        if (edges.equipment or edges.target) and LaneNeeds("equipment", settings) then
-            -- TARGET_CHANGED 已经清空上一目标整份 lane。这里立即为新目标补一次装分，
-            -- 而装备变更本身仍走普通 fast lane，避免把每次武器事件升级成额外目标装分查询。
-            F:EquipmentTick(true, edges.target and "target" or nil)
+        -- 切目标下一帧复查新目标的晚到状态；留存已经在事件边读过自身。
+        -- 合并进来的独立状态或换装事件仍保留双侧补采。
+        if edges.aura or edges.target then
+            F:Refresh("event_batch", true, not edges.aura)
         end
-        if edges.target then
+        -- 刷新会同步通知监听者。释放、重开或再次切换目标后，由新任务处理对应事实。
+        if not RefreshIsCurrent(epoch, generation) then return true end
+        local settings = Settings()
+        local targetDue = edges.target and F.pvpMetrics.targetInvalidations == targetRevision
+        if edges.equipment and LaneNeeds("equipment", settings) then
+            F:EquipmentTick(true, targetDue and "target" or nil)
+        elseif targetDue then
+            RefreshTargetGearScore()
+        end
+        if targetDue and TargetRefreshIsCurrent(epoch, generation, targetRevision) then
             targetKindCache.kind, targetKindCache.at = nil, 0
             if LaneNeeds("distance", settings) then F:DistanceTick() end
-            if LaneNeeds("metadata", settings) then F:MetadataTick() end
-            if LaneNeeds("cast", settings) then F:CastTick() end
+            if not TargetRefreshIsCurrent(epoch, generation, targetRevision) then return true end
+            if LaneNeeds("metadata", settings) then F:MetadataTick("target") end
+            if not TargetRefreshIsCurrent(epoch, generation, targetRevision) then return true end
+            if LaneNeeds("cast", settings) then F:CastTick("target") end
         end
         return true
     end, self, "P1", 2)
@@ -1330,6 +1457,7 @@ function F:_StartEvents()
         -- 事件边立即撤掉前一目标类型/职业，延迟采样尚未执行时不能短暂贴到新目标。
         -- 失效必须覆盖整份身份快照；只清职业/类型仍会把旧Buff、装分、读条贴到新目标。
         F.laneData.target, F.projections.target, F.coverage.target = {}, {}, {}
+        auraHudState.target = nil
         F.targetInvalidated = true
         F.pvpMetrics.targetInvalidations = F.pvpMetrics.targetInvalidations + 1
         targetKindCache.kind, targetKindCache.at = nil, 0
@@ -1344,7 +1472,7 @@ function F:_StartEvents()
         end
         return F:_QueueEventRefresh("target_changed", 80)
     end) == true then any = true end
-    -- PvP 武器/滑翔翼切换必须近乎即时反映到图标；1000ms 装备通道仅用于纠偏。
+    -- PvP 武器/滑翔翼切换优先走事件；200ms 装备轮询为漏事件兜底。
     if S.Events:SubscribeOptional("UNIT_EQUIPMENT_CHANGED", self, function()
         F.eventEdges = (tonumber(F.eventEdges) or 0) + 1
         return F:_QueueEventRefresh("equipment_changed", 60)
@@ -1356,8 +1484,8 @@ function F:_StartEvents()
             self.trackedIndex = self:BuildTrackedIndex(Settings())
             return self:ReconcileLanes()
         end)
-        -- CooldownObservationV3 事件只通知 revision；此处复制活动行到 player lane，不读 Native 或扫描目录。
-        S.Events:SubscribeInternal("v3.cooldown.updated", self, function()
+        -- 同一轮冷却变化全部写入后立即复制一次活动行，首读、到期均在本次回调中可见。
+        S.Events:SubscribeInternal("v3.cooldown.snapshot.updated", self, function()
             if F.cooldownHeld == true and F.enabled == true and (tonumber(F.consumerCount) or 0) > 0 then return F:CooldownTick("cooldown_service") end
             return true
         end)
@@ -1371,6 +1499,7 @@ function F:_StopEvents()
     -- 已退订的旧闭包不能写入重开后的Feature；清掉未执行失效，不保留第二个调度器。
     self.eventEpoch = self.eventEpoch + 1
     self.pendingEdges, self.pendingSince, self.pendingDue = {}, nil, nil
+    auraHudState, auraHudSettingsRevision = {}, nil
     if S.Events ~= nil and type(S.Events.UnsubscribeOwner) == "function" then S.Events:UnsubscribeOwner(self) end
     if S.Events ~= nil and type(S.Events.UnsubscribeInternalOwner) == "function" then S.Events:UnsubscribeInternalOwner(self) end
     if S.Scheduler ~= nil and type(S.Scheduler.RemoveTask) == "function" then S.Scheduler:RemoveTask(self.eventTaskName) end

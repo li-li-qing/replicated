@@ -53,93 +53,169 @@ local function MakeMarker(index)
     return { window = root, label = label, bg = bg, accent = accent }
 end
 
+local MAX_MEMBERS, PROJECTIONS_PER_TICK = 100, 16
+local projectionOptions = { worldZOffset = 1 }
+P.tokens, P.lastPoints = P.tokens or {}, P.lastPoints or {}
+P.cursor = P.cursor or 1
+if not P.byToken then
+    P.free, P.byToken, P.active, P.tokens, P.lastPoints = {}, {}, {}, {}, {}
+    for _, marker in ipairs(P.pool) do
+        S.UI:SetVisible(marker.window, false, P.owner)
+        marker.drawn = false
+        P.free[#P.free + 1] = marker
+    end
+    P.lastVisible = 0
+end
+
 function P:EnsurePool(count)
-    count = math.max(0, math.min(16, math.floor(tonumber(count) or 0)))
-    for index = #self.pool + 1, count do
+    count = math.max(0, math.min(MAX_MEMBERS, math.floor(tonumber(count) or 0)))
+    local first = #self.pool + 1
+    for index = first, count do
         local marker, err = MakeMarker(index)
-        if marker == nil then return false, err end
+        if not marker then return false, err end
         self.pool[index] = marker
-        self.metrics.allocations = #self.pool
+        self.free[#self.free + 1] = marker
+        self.metrics.allocations = index
     end
     return true
 end
 
+local function SetShown(self, marker, shown)
+    if (marker.drawn == true) == shown then return end
+    S.UI:SetVisible(marker.window, shown, self.owner)
+    marker.drawn = shown
+    self.lastVisible = self.lastVisible + (shown and 1 or -1)
+end
+
+local function ReleaseMarker(self, token)
+    local marker = self.byToken[token]
+    if not marker then return end
+    SetShown(self, marker, false)
+    local index, last = marker.index, #self.active
+    if index < last then
+        local other = self.active[last]
+        self.active[index], self.tokens[index], self.byToken[other.unitToken].index = other, other.unitToken, index
+    end
+    self.active[last], self.tokens[last], self.byToken[token], self.lastPoints[token] = nil, nil, nil, nil
+    self.free[#self.free + 1] = marker
+end
+
 function P:HideAll()
-    for _, marker in ipairs(self.pool) do S.UI:SetVisible(marker.window, false, self.owner) end
-    self.lastVisible = 0
+    for _, marker in pairs(self.byToken) do SetShown(self, marker, false) end
 end
 
 function P:Stop(reason)
-    if self.running == true then S.Scheduler:RemoveTask(self.taskName) end
-    self.running = false
-    self.active, self.tokens = {}, {} -- 释放成员token缓存；不让停用后的表保留上一团队。
-    self:HideAll()
+    if self.running then S.Scheduler:RemoveTask(self.taskName) end
+    self.running, self.interval, self.cursor = false, nil, 1
+    while #self.tokens > 0 do ReleaseMarker(self, self.tokens[#self.tokens]) end
+    return true
+end
+
+function P:DrawTokens(tokens)
+    local service = S.Services and S.Services.ScreenProjectionV3
+    if not service or type(service.ProjectUnitBatch) ~= "function" then
+        self.lastError = "screen_projection_unavailable"
+        self:HideAll()
+        return false
+    end
+    -- 原生屏幕坐标避免相机与单位使用不同世界空间；无效深度继续由共享服务拒绝。
+    local revision = self.bindingRevision
+    local points, status = service:ProjectUnitBatch(tokens, projectionOptions)
+    if revision ~= self.bindingRevision or not self.running then return true end
+    self.metrics.ticks = self.metrics.ticks + 1
+    self.metrics.projections = self.metrics.projections + #tokens
+    self.lastError, self.lastBatchStatus, self.lastProjectionAt = nil, status, S.NowMs and S.NowMs()
+    for _, token in ipairs(tokens) do
+        local marker = self.byToken[token]
+        local point = points and points[token]
+        self.lastPoints[token] = point
+        if point and point.visible and tonumber(point.x) and tonumber(point.y) then
+            S.UI:SetAnchor(marker.window, "UIParent", math.floor(point.x - 77), math.floor(point.y - 62), self.owner)
+            SetShown(self, marker, true)
+        else
+            SetShown(self, marker, false)
+            self.metrics.hidden = self.metrics.hidden + 1
+        end
+    end
     return true
 end
 
 function P:VisualTick()
-    if self.running ~= true or #self.active == 0 then return true end
-    local projection = S.Services and S.Services.ScreenProjectionV3 or nil
-    if type(projection) ~= "table" or type(projection.ProjectUnitBatch) ~= "function" then self.lastError="screen_projection_unavailable"; self:HideAll(); return false end -- 无显示时必须区分没有 Buff 与投影服务缺失，导出只读此事实。
-    local tokens = self.tokens or {} -- 名单随 Reconcile 变，位置每帧投影。实机命中 Buff 后，相机世界门曾算出 forward=-2026.44，
-    -- 提前隐藏本人标记；此处使用 ScreenProjectionV3 原生 screen 车道，不能混用相机和单位 world 空间。
-    -- 无屏幕点或非正 depth 仍由共享服务拒绝，不猜偏移或伪造本人位置。
+    local count = #self.tokens
+    if not self.running or count == 0 then return true end
+    if count <= PROJECTIONS_PER_TICK then return self:DrawTokens(self.tokens) end
+    local batch = {}
+    local target = Feature:GetSacPriorityTarget()
+    if self.byToken.player then batch[1] = "player" end
+    if target ~= "player" and self.byToken[target] then batch[#batch + 1] = target end
+    while #batch < PROJECTIONS_PER_TICK do
+        if self.cursor > count then self.cursor = 1 end
+        local token = self.tokens[self.cursor]
+        self.cursor = self.cursor + 1
+        if token ~= "player" and token ~= target then batch[#batch + 1] = token end
+    end
+    return self:DrawTokens(batch)
+end
 
-
-
-
-    local points, batchStatus = projection:ProjectUnitBatch(tokens, {
-        worldZOffset = 1,
-    })
-    self.metrics.ticks = (tonumber(self.metrics.ticks) or 0) + 1
-    self.metrics.projections = (tonumber(self.metrics.projections) or 0) + #tokens
-    local visible = 0
-    self.lastError=nil -- 投影服务恢复后清掉当前错误；每个隐藏原因仍由 lastPoints 保留。
-    self.lastBatchStatus=batchStatus
-    self.lastProjectionAt=S.NowMs and S.NowMs()
-    self.lastPoints=points -- 每帧替换最多16点，仅保留坐标/失败原因；不积累帧日志或额外发起投影查询。
-    for index = 1, math.min(#self.active, #self.pool) do
-        local row, marker = self.active[index], self.pool[index]
-        local point = type(points) == "table" and points[row.unitToken] or nil
-        if type(point) == "table" and point.visible == true and tonumber(point.x) ~= nil and tonumber(point.y) ~= nil then
-            local name = tostring(row.name or row.unitToken or "")
-            S.UI:SetText(marker.label, "牺牲之舞 · " .. name, self.owner)
-            S.UI:SetAnchor(marker.window, "UIParent", math.floor(tonumber(point.x) - 77), math.floor(tonumber(point.y) - 62), self.owner)
-            S.UI:SetVisible(marker.window, true, self.owner)
-            visible = visible + 1
-        else
-            S.UI:SetVisible(marker.window, false, self.owner)
-            self.metrics.hidden = (tonumber(self.metrics.hidden) or 0) + 1
+function P:ApplyChanges(changes, interval)
+    if next(changes) then self.bindingRevision = (self.bindingRevision or 0) + 1 end
+    local added = {}
+    for token, name in pairs(changes) do
+        local marker = self.byToken[token]
+        if marker and marker.name ~= name then ReleaseMarker(self, token) end
+    end
+    for token, name in pairs(changes) do
+        if name and not self.byToken[token] then
+            local ok, err = self:EnsurePool(#self.active + 1)
+            if not ok then self.lastError = err; self:Stop("pool_failed"); return false, err end
+            local marker = table.remove(self.free)
+            if marker then
+                local index = #self.active + 1
+                marker.index, marker.name = index, name
+                self.byToken[token], self.tokens[index] = marker, token
+                self.active[index] = { unitToken = token, name = name }
+                S.UI:SetText(marker.label, "牺牲之舞 · " .. name, self.owner)
+                added[#added + 1] = token
+            end
         end
     end
-    for index = #self.active + 1, math.max(self.lastVisible, #self.pool) do
-        local marker = self.pool[index]
-        if marker ~= nil then S.UI:SetVisible(marker.window, false, self.owner) end
+    if #self.active == 0 then return self:Stop("empty") end
+    -- 将额外轮次摊在用户的绘制间隔内。帧率不足时优先保障自己/目标，每次仍最多投影16人。
+    if #self.active > PROJECTIONS_PER_TICK then
+        local rounds = math.ceil((#self.active - 2) / (PROJECTIONS_PER_TICK - 2))
+        interval = math.max(1, math.floor(interval / rounds))
     end
-    self.lastVisible = visible
+    if not self.running or not S.Scheduler.tasks[self.taskName] then
+        local add = S.Scheduler.AddHighFrequencyTask or S.Scheduler.AddTask
+        if not add(S.Scheduler, self.taskName, interval, function() return P:VisualTick() end, false, self, "P4", 1) then
+            self.lastError = "team sac overlay task failed"
+            self:Stop("task_failed")
+            return false, self.lastError
+        end
+        if S.Scheduler.SetTaskModule then S.Scheduler:SetTaskModule(self.taskName, Feature.Id, true) end
+        self.running = true
+    elseif self.interval ~= interval and S.Scheduler.SetTaskInterval then
+        S.Scheduler:SetTaskInterval(self.taskName, interval, true)
+    end
+    self.interval = interval
+    if #added > PROJECTIONS_PER_TICK then return self:VisualTick() end
+    if #added > 0 then return self:DrawTokens(added) end
     return true
 end
 
-function P:Reconcile(reason)
-    local projection = type(Feature.GetProjection) == "function" and Feature:GetProjection() or {}
-    local enabled = FeatureEnabled() and projection.sacEnabled == true
-    local active = enabled and type(projection.sacActive) == "table" and projection.sacActive or {}
-    if enabled ~= true or #active == 0 then return self:Stop(reason) end
-    local ok, err = self:EnsurePool(#active)
-    if ok ~= true then self.lastError=err; self:Stop("pool_failed"); return false, err end
-    self.active = active
-    self.tokens = {}
-    for index=1,math.min(#active,#self.pool) do self.tokens[index]=active[index].unitToken end
-    -- 重复投影边沿保留待执行视觉任务；只有从无活跃成员进入活跃状态才分配调度资源。
-    if self.running ~= true or not (S.Scheduler.tasks and S.Scheduler.tasks[self.taskName]) then
-        ok = (S.Scheduler.AddHighFrequencyTask or S.Scheduler.AddTask)(S.Scheduler,self.taskName, projection.sacRefreshMs or 50, function() return P:VisualTick() end, false, self, "P4", 1)
-    elseif type(S.Scheduler.SetTaskInterval)=="function" then
-        S.Scheduler:SetTaskInterval(self.taskName,projection.sacRefreshMs or 50,true)
+function P:Reconcile(reason, changes)
+    if not FeatureEnabled() then return self:Stop(reason) end
+    if changes then
+        local enabled, interval = Feature:GetSacOverlaySettings()
+        if not enabled then return self:Stop(reason) end
+        return self:ApplyChanges(changes, interval)
     end
-    if ok ~= true then self.lastError="team sac overlay task failed"; self:Stop("task_failed"); return false, self.lastError end
-    if type(S.Scheduler.SetTaskModule) == "function" then S.Scheduler:SetTaskModule(self.taskName, Feature.Id, true) end
-    self.running = true
-    return self:VisualTick()
+    local projection = Feature:GetProjection()
+    if not projection.sacEnabled then return self:Stop(reason) end
+    local wanted = {}
+    for _, row in ipairs(projection.sacActive) do wanted[row.unitToken] = row.name end
+    for token in pairs(self.byToken) do if not wanted[token] then wanted[token] = false end end
+    return self:ApplyChanges(wanted, projection.sacRefreshMs or 50)
 end
 
 function P:Describe()
@@ -157,7 +233,7 @@ function P:Describe()
 end
 
 if S.Events ~= nil and type(S.Events.SubscribeInternal) == "function" then
-    S.Events:SubscribeInternal(Feature.UpdateTopic, P, function() P:Reconcile("team_tools_projection") end)
+    S.Events:SubscribeInternal(Feature.UpdateTopic, P, function(_, _, reason, changes) P:Reconcile(reason, changes) end)
     S.Events:SubscribeInternal((S.FeatureRuntime and S.FeatureRuntime.LifecycleTopic) or "v3.feature.lifecycle", P,
         function(_, featureId) if tostring(featureId or "") == Feature.Id then P:Reconcile("sac_lifecycle") end end)
 end

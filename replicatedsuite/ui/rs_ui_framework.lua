@@ -735,6 +735,11 @@ local function TryNativeAnchorMatches(widget, parent, x, y)
     return rawMatch or scaledMatch, true
 end
 
+-- 只读核对相对指定控件的实际位置，不提交锚点或改写缓存。
+function UI:NativeAnchorMatches(widget, parent, x, y)
+    return TryNativeAnchorMatches(widget, parent, x, y)
+end
+
 local function RecordCacheRepair(kind, widget, explicitOwner)
     kind = tostring(kind or "unknown")
     metrics.cacheRepairs = (tonumber(metrics.cacheRepairs) or 0) + 1
@@ -916,17 +921,17 @@ function UI:AdoptEditableInputDraftText(widget,owner,baseline)
     return true,text
 end
 
-function UI:SetText(widget, value, owner)
-    local usable = WidgetUsable(widget)
-    if usable ~= true or type(widget.SetText) ~= "function" then return false end
+local function ApplyText(self, widget, value, owner, requireAcceptance)
+    local usable, usableErr = WidgetUsable(widget)
+    if usable ~= true or type(widget.SetText) ~= "function" then return false, false, usableErr or "native_text_unavailable" end
     local text = tostring(value or "")
     local row = GetState(widget)
-    if row.text == text then
+    if row.text == text and (not requireAcceptance or not row.textUnconfirmed) then
         -- 旧页仍可直接改原生标签，仅缓存命中时验证，使普通写无分配且低成本。
         local nativeText, known = TryNativeText(widget)
         if not known or nativeText == text then
             RecordAttempt("SET_TEXT", widget, false, 0, owner)
-            return false
+            return true, false
         end
         -- 显式提交/拒绝可以覆盖用户草稿，但必须先完成合法输入的缓存交接。
         if self:AdoptInputDraftText(widget,owner) ~= true then
@@ -934,11 +939,26 @@ function UI:SetText(widget, value, owner)
             RecordCacheRepair("text", widget, owner)
         end
     end
-    local ok, err = pcall(function() widget:SetText(text) end)
-    if ok ~= true then RecordNativeSafetyFailure("SET_TEXT", widget, err, owner); return false end
+    local ok, result = pcall(function() return widget:SetText(text) end)
+    if ok ~= true or (requireAcceptance and result == false) then
+        if requireAcceptance then row.text, row.textUnconfirmed = nil, nil end
+        RecordNativeSafetyFailure("SET_TEXT", widget, result, owner)
+        return false, false, "native_text_rejected"
+    end
     row.text = text
+    row.textUnconfirmed = not requireAcceptance and result == false or nil
     RecordAttempt("SET_TEXT", widget, true, 1, owner)
-    return true
+    return true, true
+end
+
+function UI:SetText(widget, value, owner)
+    local _, changed = ApplyText(self, widget, value, owner)
+    return changed
+end
+
+-- 显式确认接口把 no-op 与拒绝分开；旧 Set 继续返回单个 changed，旧 Native 返回语义不变。
+function UI:EnsureText(widget, value, owner)
+    return ApplyText(self, widget, value, owner, true)
 end
 
 function UI:SetVisible(widget, visible, owner)
@@ -1007,9 +1027,9 @@ function UI:EnsureVisible(widget, visible, owner)
 end
 
 -- Native drawable、文字 style、SetColor(r,g,b,a) 小组合适配器的共享颜色 Diff；治疗标记动画可重绘，静态状态首次应用后应零 Native 写。
-function UI:SetColor(widget, red, green, blue, alpha, owner)
-    local usable = WidgetUsable(widget)
-    if usable ~= true then return false end
+local function ApplyColor(widget, red, green, blue, alpha, owner, requireAcceptance)
+    local usable, usableErr = WidgetUsable(widget)
+    if usable ~= true then return false, false, usableErr end
     local r = tonumber(red) or 0
     local g = tonumber(green) or 0
     local b = tonumber(blue) or 0
@@ -1021,9 +1041,9 @@ function UI:SetColor(widget, red, green, blue, alpha, owner)
         local legacy = row.color
         sameColor = type(legacy) == "table" and legacy[1] == r and legacy[2] == g and legacy[3] == b and legacy[4] == a
     end
-    if sameColor then
+    if sameColor and (not requireAcceptance or not row.colorUnconfirmed) then
         RecordAttempt("SET_COLOR", widget, false, 0, owner)
-        return false
+        return true, false
     end
     -- LABEL 颜色在 TextStyle:SetColor，不在 widget（widget SetColor 仅 drawable）；
     -- easypull.lua:267、rp_ui.lua:2348、Theme 均通过 style。直接传标签的世界引导点须在此解析 style，避免用永不会成功的写阻止显现。
@@ -1032,16 +1052,32 @@ function UI:SetColor(widget, red, green, blue, alpha, owner)
         local style = target.style
         if style == nil or type(style.SetColor) ~= "function" then
             RecordAttempt("SET_COLOR", widget, false, 0, owner)
-            return false
+            return false, false, "native_color_unavailable"
         end
         target = style
     end
-    local ok, err = pcall(function() target:SetColor(r, g, b, a) end)
-    if ok ~= true then RecordNativeSafetyFailure("SET_COLOR", widget, err, owner); return false end
+    local ok, result = pcall(function() return target:SetColor(r, g, b, a) end)
+    if ok ~= true or (requireAcceptance and result == false) then
+        if requireAcceptance then
+            row.colorR, row.colorG, row.colorB, row.colorA, row.color, row.colorUnconfirmed = nil, nil, nil, nil, nil, nil
+        end
+        RecordNativeSafetyFailure("SET_COLOR", widget, result, owner)
+        return false, false, "native_color_rejected"
+    end
     row.colorR, row.colorG, row.colorB, row.colorA = r, g, b, a
     row.color = nil
+    row.colorUnconfirmed = not requireAcceptance and result == false or nil
     RecordAttempt("SET_COLOR", widget, true, math.max(1, math.floor(tonumber(widget.rsUiColorNativeCalls) or 1)), owner)
-    return true
+    return true, true
+end
+
+function UI:SetColor(widget, red, green, blue, alpha, owner)
+    local _, changed = ApplyColor(widget, red, green, blue, alpha, owner)
+    return changed
+end
+
+function UI:EnsureColor(widget, red, green, blue, alpha, owner)
+    return ApplyColor(widget, red, green, blue, alpha, owner, true)
 end
 
 -- RU 图标用 ClearAllTextures/AddTexture，清除与添加视为一次提交。
@@ -1224,23 +1260,13 @@ function UI:EnsureExtent(widget, width, height, owner)
     return false, false, "native_extent_rejected"
 end
 
-function UI:SetAnchor(widget, parent, x, y, owner)
-    local usable = WidgetUsable(widget)
-    if usable ~= true or type(widget.AddAnchor) ~= "function" then return false end
-    local nativeParent
-    nativeParent, parent = self:ResolveNativeAnchorTarget(parent)
-    if parent == nil or nativeParent == nil then RecordNativeSafetyFailure("SET_ANCHOR", widget, "parent_required", owner); return false end
-    if GeometryWriteDeferred(widget, owner, "anchor") then RecordAttempt("SET_ANCHOR", widget, false, 0, owner); return false end
-    local ax, ay = tonumber(x) or 0, tonumber(y) or 0
-    local row = GetState(widget)
-    if SameAnchor(row, parent, ax, ay) then
-        local nativeMatches, known = TryNativeAnchorMatches(widget, parent, ax, ay)
-        if not known or nativeMatches == true then
-            RecordAttempt("SET_ANCHOR", widget, false, 0, owner)
-            return false
-        end
-        RecordCacheRepair("anchor", widget, owner)
-    end
+local function AnchorWriteDeferred(widget, owner)
+    if not GeometryWriteDeferred(widget, owner, "anchor") then return false end
+    RecordAttempt("SET_ANCHOR", widget, false, 0, owner)
+    return true
+end
+
+local function CommitAnchor(widget, nativeParent, logicalParent, ax, ay, owner, row)
     local nativeCalls = 0
     if type(widget.RemoveAllAnchors) == "function" then
         -- 与 extent 同一 Native 成功判据；坐标仍为 UIParent logical，不做缩放。
@@ -1254,10 +1280,29 @@ function UI:SetAnchor(widget, parent, x, y, owner)
         return false
     end
     nativeCalls = nativeCalls + 1
-    row.anchorParent, row.anchorX, row.anchorY = parent, ax, ay
+    row.anchorParent, row.anchorX, row.anchorY = logicalParent, ax, ay
     row.anchorTopLeft = nil
     RecordAttempt("SET_ANCHOR", widget, true, nativeCalls, owner)
     return true
+end
+
+function UI:SetAnchor(widget, parent, x, y, owner)
+    local usable = WidgetUsable(widget)
+    if usable ~= true or type(widget.AddAnchor) ~= "function" then return false end
+    local nativeParent, logicalParent = self:ResolveNativeAnchorTarget(parent)
+    if logicalParent == nil or nativeParent == nil then RecordNativeSafetyFailure("SET_ANCHOR", widget, "parent_required", owner); return false end
+    if AnchorWriteDeferred(widget, owner) then return false end
+    local ax, ay = tonumber(x) or 0, tonumber(y) or 0
+    local row = GetState(widget)
+    if SameAnchor(row, logicalParent, ax, ay) then
+        local nativeMatches, known = TryNativeAnchorMatches(widget, logicalParent, ax, ay)
+        if not known or nativeMatches == true then
+            RecordAttempt("SET_ANCHOR", widget, false, 0, owner)
+            return false
+        end
+        RecordCacheRepair("anchor", widget, owner)
+    end
+    return CommitAnchor(widget, nativeParent, logicalParent, ax, ay, owner, row)
 end
 
 function UI:EnsureAnchor(widget, parent, x, y, owner)
@@ -1268,14 +1313,21 @@ function UI:EnsureAnchor(widget, parent, x, y, owner)
     if logicalParent == nil or nativeParent == nil then return false, false, "parent_required" end
     local ax, ay = tonumber(x) or 0, tonumber(y) or 0
     local row = GetState(widget)
+    local changed
     if SameAnchor(row, logicalParent, ax, ay) then
         local nativeMatches, known = TryNativeAnchorMatches(widget, logicalParent, ax, ay)
         if known ~= true or nativeMatches == true then
             RecordAttempt("SET_ANCHOR_ENSURE", widget, false, 0, owner)
             return true, false, nil
         end
+        -- 原生偏移与相同的缓存目标不一致时，保留 SetAnchor 的复核及修复诊断。
+        changed = self:SetAnchor(widget, logicalParent, ax, ay, owner)
+    else
+        -- 父组件的同步解析可回调并使控件失效。写入前重新验证控件，复用已解析的父对象。
+        if WidgetUsable(widget) == true and type(widget.AddAnchor) == "function" and not AnchorWriteDeferred(widget, owner) then
+            changed = CommitAnchor(widget, nativeParent, logicalParent, ax, ay, owner, row)
+        end
     end
-    local changed = self:SetAnchor(widget, logicalParent, ax, ay, owner)
     if changed == true then return true, true, nil end
     return false, false, "native_anchor_rejected"
 end

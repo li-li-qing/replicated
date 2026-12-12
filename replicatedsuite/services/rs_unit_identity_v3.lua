@@ -46,17 +46,18 @@ local function NormalizeName(value)
     return string.lower(Trim(value))
 end
 
-local function SplitWorldName(value)
-    local full = NormalizeName(value)
+local function SplitNormalizedWorldName(full)
     if full == "" then return "", "", nil end
     local base, world = string.match(full, "^(.-)@(.+)$")
     if base ~= nil and base ~= "" and world ~= nil and world ~= "" then return full, base, world end
     return full, full, nil
 end
 
-local function NamesEquivalent(left, right)
-    local lf, lb, lw = SplitWorldName(left)
-    local rf, rb, rw = SplitWorldName(right)
+local function SplitWorldName(value)
+    return SplitNormalizedWorldName(NormalizeName(value))
+end
+
+local function WorldNamesEquivalent(lf, lb, lw, rf, rb, rw)
     if lf == "" or rf == "" then return false end
     if lf == rf then return true end
     -- COMBAT_MSG 常为短名，官方 getter 可为 Name@World；不能合并两个明确不同的世界限定名，只允许短名与限定名匹配。
@@ -145,26 +146,19 @@ function I:_TouchEntry(id)
     local entry = self.cache[id]
     if entry ~= nil then return entry end
     self.cacheSerial = self.cacheSerial + 1
-    entry = { id = id, serial = self.cacheSerial, createdAt = NowMs(), lastAccessAt = NowMs() }
+    local now = NowMs()
+    entry = { id = id, serial = self.cacheSerial, createdAt = now, lastAccessAt = now }
+    -- FIFO 的写入位置也是下一次应淘汰的位置，替换一个 ID 即可释放旧身份。
+    local slot = self.cacheHead
+    local previousId = self.cacheOrder[slot]
+    if previousId ~= nil then
+        self.cache[previousId] = nil
+    else
+        self.cacheCount = self.cacheCount + 1
+    end
+    self.cacheOrder[slot] = id
+    self.cacheHead = slot % self.cacheMax + 1
     self.cache[id] = entry
-    self.cacheCount = self.cacheCount + 1
-    self.cacheOrder[#self.cacheOrder + 1] = { id = id, serial = entry.serial }
-    while self.cacheCount > self.cacheMax do
-        local row = self.cacheOrder[self.cacheHead]
-        self.cacheHead = self.cacheHead + 1
-        if row ~= nil then
-            local current = self.cache[row.id]
-            if current ~= nil and current.serial == row.serial then
-                self.cache[row.id] = nil
-                self.cacheCount = self.cacheCount - 1
-            end
-        end
-    end
-    if self.cacheHead > 512 and self.cacheHead > (#self.cacheOrder / 2) then
-        local compact = {}
-        for index = self.cacheHead, #self.cacheOrder do compact[#compact + 1] = self.cacheOrder[index] end
-        self.cacheOrder, self.cacheHead = compact, 1
-    end
     return entry
 end
 
@@ -227,24 +221,46 @@ function I:GetById(rawId, options)
     }
 end
 
-function I:ResolveCombatEndpoint(rawId, sourceName, targetName)
+local function MatchCombatRole(officialName, sourceName, targetName)
+    local full, base, world = SplitWorldName(officialName)
+    local sourceMatch = WorldNamesEquivalent(full, base, world, SplitWorldName(sourceName))
+    local targetMatch = WorldNamesEquivalent(full, base, world, SplitWorldName(targetName))
+    if sourceMatch and targetMatch then return "ambiguous" end
+    if sourceMatch then return "source" end
+    if targetMatch then return "target" end
+end
+
+function I:ResolveCombatEndpoint(rawId, sourceName, targetName, includeKind)
     local id = ValidId(rawId)
     if id == nil then return nil end
     local officialName = self:_ReadNameById(id, NowMs())
     if officialName == nil then return nil end
-    local sourceMatch = NamesEquivalent(officialName, sourceName)
-    local targetMatch = NamesEquivalent(officialName, targetName)
-    if sourceMatch == targetMatch then
-        if sourceMatch then self.endpointAmbiguous = self.endpointAmbiguous + 1 end
-        return nil
+    local entry = self.cache[id]
+    local role
+    if entry and entry.matchOfficial == officialName and entry.matchSource == sourceName and entry.matchTarget == targetName then
+        role = entry.matchRole
+    else
+        role = MatchCombatRole(officialName, sourceName, targetName)
+        -- 每个现有 ID 槽只记最近的一对名字。换目标、换攻击方向或官方名称变化都重新校验。
+        if entry and type(sourceName) == "string" and #sourceName <= 512 and type(targetName) == "string" and #targetName <= 512 then
+            entry.matchOfficial, entry.matchSource, entry.matchTarget, entry.matchRole = officialName, sourceName, targetName, role
+        end
     end
+    if role == "ambiguous" then self.endpointAmbiguous = self.endpointAmbiguous + 1; return nil end
+    if role == nil then return nil end
     self.endpointBinds = self.endpointBinds + 1
-    return {
-        role = sourceMatch and "source" or "target",
+    local binding = {
+        role = role,
         id = id,
         officialName = officialName,
         confidence = "verified_id_name",
     }
+    if includeKind == true or (includeKind == "target" and role == "target") then
+        -- 名称查询可能进入 Native。绑定完成后取类型缓存的时钟，缺失类型也视为已查。
+        binding.kind = self:_ReadKindById(id, NowMs())
+        binding.kindChecked = true
+    end
+    return binding
 end
 
 function I:RefreshPlayerIdentity(force)
@@ -290,6 +306,8 @@ function I:IsPlayerIdentityReady()
     return type(self.player) == "table" and self.player.reliable == true
 end
 
+-- 团战中逐事件判断两端姓名；本人的两个名字只在角色/跨服名变化时重新拆分。
+local playerNameParts={}
 function I:IsPlayerName(value)
     local normalized = NormalizeName(value)
     if normalized == "" then return false end
@@ -297,7 +315,14 @@ function I:IsPlayerName(value)
     if type(player) ~= "table" then player = self:RefreshPlayerIdentity(false) end
     if type(player) ~= "table" then return false end
     if normalized == tostring(player.normalizedName or "") or normalized == tostring(player.normalizedWorldName or "") then return true end
-    return NamesEquivalent(value, player.name) or NamesEquivalent(value, player.nameWithWorld)
+    if playerNameParts.name ~= player.name or playerNameParts.qualified ~= player.nameWithWorld then
+        playerNameParts.name,playerNameParts.qualified=player.name,player.nameWithWorld
+        playerNameParts.full,playerNameParts.base,playerNameParts.world=SplitWorldName(player.name)
+        playerNameParts.qualifiedFull,playerNameParts.qualifiedBase,playerNameParts.qualifiedWorld=SplitWorldName(player.nameWithWorld)
+    end
+    local full, base, world = SplitNormalizedWorldName(normalized)
+    return WorldNamesEquivalent(full, base, world, playerNameParts.full,playerNameParts.base,playerNameParts.world)
+        or WorldNamesEquivalent(full, base, world, playerNameParts.qualifiedFull,playerNameParts.qualifiedBase,playerNameParts.qualifiedWorld)
 end
 
 -- 战斗事件的已绑定 ID 与完整跨服名优先于短名兼容，避免把同名玩家的输出归给自己。

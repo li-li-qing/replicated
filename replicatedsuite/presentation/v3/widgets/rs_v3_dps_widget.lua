@@ -240,7 +240,7 @@ local function CreateWidget()
     function instance:Refresh()
         if self.view == "test" then return self:RefreshDamageTest() end
         local settings = Feature:GetSettingsProjection()
-        local projection = Feature:GetProjection({ mode = settings.mode, side = settings.side, metric = settings.metric, displayRows = settings.displayRows })
+        local projection = Feature:GetProjection({ mode = settings.mode, side = settings.side, metric = settings.metric, displayRows = settings.displayRows, liveHealth = true })
         local p = projection.projection or {}
         local rows = type(p.rows) == "table" and p.rows or {}
         self.table:SetItems(rows, "dps_widget:" .. tostring(p.revision or 0) .. ":" .. tostring(p.mode or "") .. ":" .. tostring(p.side or "") .. ":" .. tostring(p.metric or ""))

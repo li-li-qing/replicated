@@ -27,6 +27,38 @@ local function Boot(disk)
     function h:Damage(kind,id,time) h.at=time or h.at;f.Authority:OnCombatFact({kind=kind,category='damage',targetName='Me',sourceName='Enemy',abilityName='Test',amount=321,rawAbilityId=id,receivedAt=h.at,sequence=1}) end
     return h,s,f,s.Persistence
 end
+Test('long incoming burst keeps the last 96 in order without shifting old hits',function()
+    local h,s,f=Boot()
+    f.State.settings.showDebuffs=false
+    local a=f.Authority
+    local remove, shifted=table.remove,0
+    table.remove=function(t,i)
+        if t==a.incoming and i==1 then shifted=shifted+#t-1 end
+        return remove(t,i)
+    end
+    local ok,err=pcall(function()
+        for i=1,10000 do
+            a:OnCombatFact({category='damage',targetName='Me',sourceName='Enemy',abilityName='Hit',
+                sequence=i,amount=i,receivedAt=5000})
+        end
+    end)
+    table.remove=remove
+    assert(ok,err)
+    local snapshot=a:GetIncomingSnapshot()
+    assert(#snapshot==96 and snapshot[1].sequence==9905 and snapshot[96].sequence==10000)
+    snapshot[1].amount=0
+    local record=a:FinalizeDeath(5000,10001)
+    assert(#record.events==96 and record.totalDamage==(9905+10000)*48 and a.incomingAccepted==10000)
+    for i,row in ipairs(record.events) do assert(row.amount==9904+i) end
+    assert(record.lethal.amount==10000 and a:GetHealth().incoming==0)
+    for i=1,96 do h:Damage('spell_damage',10,6000) end
+    h:Damage('spell_damage',11,50000)
+    local slots=0
+    for key in pairs(a.incoming) do if type(key)=='number' then slots=slots+1 end end
+    assert(slots==1,'expired incoming events remained referenced')
+    assert(a:GetHealth().incoming==1 and #a:FinalizeDeath(50000,2).events==1)
+    assert(shifted==0,'old event slots shifted: '..shifted)
+end)
 Test('both lanes keep icon stack and millisecond duration',function()
     local h,s,f=Boot();assert(f.Authority:SampleDebuffs(4000,true));assert(h.options.buff==true)
     local r=f.Authority:FinalizeDeath(5000,2)
@@ -86,11 +118,16 @@ Test('status lifecycle events defer and coalesce reads then release on shutdown'
     local listeners={};s.Events={SubscribeOptional=function(_,event,owner,fn)listeners[event]={owner,fn};return true end,
         UnsubscribeOwner=function(_,owner)for event,row in pairs(listeners)do if row[1]==owner then listeners[event]=nil end end end}
     local aura=s.Services.AuraObservationV3;aura.AcquireConsumer=function()return true end;aura.ReleaseConsumer=function()return true end
-    s.Services.CombatEventBusV3={Subscribe=function()return true end,Unsubscribe=function()return true end}
+    local interest
+    s.Services.CombatEventBusV3={Subscribe=function()return true end,Unsubscribe=function()return true end,
+        SetFactInterest=function(_,owner,mask) assert(owner==f);interest=mask;return true end}
     s.FeatureRuntime={RegisterImplementation=function()return true end}
     dofile('features/combat/death_review/rs_death_review_feature.lua')
     assert(f:Enable());assert(h.reads==0 and listeners.BUFF_UPDATE and listeners.DEBUFF_UPDATE)
+    assert(interest and interest.damage and not interest.heal and not interest.aura and not interest.miss)
     assert(h.tasks[f.Authority.debuffSampleTask]());h.tasks[f.Authority.debuffSampleTask]=nil
+    listeners.BUFF_UPDATE[2](f,'add','mate');listeners.DEBUFF_UPDATE[2](f,'remove','slave')
+    assert(not h.tasks[f.Authority.debuffSampleTask])
     h.at=4100;listeners.BUFF_UPDATE[2](f);listeners.DEBUFF_UPDATE[2](f);assert(h.reads==1)
     h.at=4200;assert(h.tasks[f.Authority.debuffSampleTask]());assert(h.reads==2)
     h.at=4300;listeners.BUFF_UPDATE[2](f);assert(f:Disable())

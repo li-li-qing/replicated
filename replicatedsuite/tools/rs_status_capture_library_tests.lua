@@ -107,9 +107,9 @@ Test('incremental domain library import preserves manual target-only placement',
     assert(not F:IsTrackedChannel(21,'player','auto') and not F:IsTrackedChannel(21,'player','buff') and not F:IsTrackedChannel(21,'player','debuff'),'library reimport resurrected self tracking')
 end)
 Test('row write failure preserves committed selection and reports an error without navigation',function()
-    Reset();assert(F:SetTrackedPlacement(21,'player','buff',true));local page=assert(host:Build());page:SwitchTab('library')
+    Reset();assert(F:SetTrackedPlacement(21,'player','debuff',true));local page=assert(host:Build());page:SwitchTab('library')
     local row=Find(host.widgets.v3_buff_library_table.items,21);assert(row)
-    local col;for _,c in ipairs(host.widgets.v3_buff_library_table.spec.columns)do if c.id=='player_buff'then col=c end end
+    local col;for _,c in ipairs(host.widgets.v3_buff_library_table.spec.columns)do if c.id=='player_debuff'then col=c end end
     local before=store.get();local save=S.Api.SaveData;S.Api.SaveData=function()return false,'disk unavailable'end
     local ok=col.onClick(row);S.Api.SaveData=save
     assert(ok==false and page.activeTab=='library' and Equal(before,store.get()))
@@ -246,6 +246,40 @@ Test('incomplete observation never says previously observed status disappeared',
     Reset();facts.player[21]=Fact(21,'buff');F:CaptureManagementFreeze();F:ObserveManagementRows('player',{}, {available=false,complete=false,reliable=false},101)
     assert(Find(F:GetManagementProjection({view='frozen'}),21).present==true,'incomplete scan fabricated disappearance')
 end)
+Test('full Buff history stays available without walking expired IDs on every observation',function()
+    Reset()
+    assert(F:CaptureManagementFreeze())
+    local state=F.managementFreeze
+    local complete={available=true,complete=true,reliable=true}
+    local partial={available=true,complete=false,reliable=false}
+    local function observe(id,coverage)
+        F:ObserveManagementRows('target',id and {{id=id,name='observed',category='buff'}} or {},coverage,now)
+    end
+    for id=1,1024 do observe(id,complete) end
+    assert(#state.rows.target==1024 and not state.byId.target[1].present)
+    local originalPairs, historicalScans=pairs,0
+    _G.pairs=function(t)
+        if t==state.byId.target then historicalScans=historicalScans+1 end
+        return originalPairs(t)
+    end
+    local ok,err=pcall(function()
+        for i=1,1000 do observe(1024,complete) end
+        observe(1,partial)
+        assert(state.byId.target[1].present and state.byId.target[1024].present)
+        observe(nil,partial)
+        assert(state.byId.target[1].present)
+        observe(1025,complete)
+        assert(state.overflow and not state.byId.target[1].present and not state.byId.target[1024].present)
+        observe(1,complete)
+        assert(state.byId.target[1].present and #state.rows.target==1024)
+        local revision=state.revision
+        observe(1,complete)
+        assert(state.revision==revision,'unchanged overflow invalidated the history view')
+    end)
+    _G.pairs=originalPairs
+    assert(ok,err)
+    assert(historicalScans==0,'full history scans: '..historicalScans)
+end)
 Test('newly observed shared metadata invalidates inactive tracked icon cache',function()
     Reset();dofile('services/rs_buff_metadata_v3.lua');local M=S.Services.BuffMetadataV3;assert(F:SetTrackedId(21,'auto',true));local first=F:GetManagementProjection({view='tracked'})
     assert(M:Remember(21,'name','observed.dds'));local second=F:GetManagementProjection({view='tracked'})
@@ -274,4 +308,40 @@ Test('legacy cooldown package command remains supported by the unified CD source
     for _,row in ipairs(host.widgets.v3_buff_cooldown_table.items)do assert(row.tracked and F:IsUnifiedCooldownTracked(row.id))end
 end)
 
+Test('library reads one cooldown snapshot per change and skips it for pure effect packs',function()
+    Reset()
+    assert(F:ImportBuiltinPack('cooldown:skill',false))
+    local packs=S.Data.StatusTrackingCatalogV3.Packs
+    local tracked=packs['cooldown:skill'].entries
+    local revision,healthReads,snapshots=1,0,0
+    local provider={
+        GetRevision=function() return revision end,
+        GetHealth=function() healthReads=healthReads+1;return {revision=revision} end,
+        GetTrackedRows=function()
+            snapshots=snapshots+1
+            local rows={{id=tracked[1].id,kind='mate',timeText='mate',active=true}}
+            for _,item in ipairs(tracked) do
+                rows[#rows+1]={id=item.id,kind='skill',active=true,timeText='own '..revision,timeLeft=revision*100,
+                    authority='LocalNative',iconPath='own.dds',name='skill '..item.id}
+            end
+            return rows
+        end,
+    }
+    S.Services.CooldownObservationV3=provider
+    local options={view='library',pack='cooldown:skill'}
+    local first=F:GetManagementProjection(options)
+    for i=1,500 do assert(first==F:GetManagementProjection(options)) end
+    revision=2
+    local changed=F:GetManagementProjection(options)
+    for _,row in ipairs(changed) do assert(row.tracked and row.timeText=='own 2' and row.timeLeft==200 and row.authority=='LocalNative') end
+    local effectOptions={view='library',pack='recommended'}
+    local effects=F:GetManagementProjection(effectOptions);revision=3
+    local stable=effects==F:GetManagementProjection(effectOptions)
+    print(('LIBRARY_CACHE skills=%d health_reads=%d snapshots=%d'):format(#tracked,healthReads,snapshots))
+    assert(first~=changed and #changed==#tracked and healthReads==0 and snapshots==2 and stable)
+    assert(F:GetManagementProjection({view='cooldowns'}))
+    assert(F:GetManagementProjection({view='cooldowns'}))
+    assert(snapshots==3 and healthReads==0)
+    S.Services.CooldownObservationV3=nil
+end)
 print(string.format('CAPTURE LIBRARY RESULT %d passed / %d failed (%s)',passed,failed,_VERSION));if failed>0 then error('capture/library regression failed') end

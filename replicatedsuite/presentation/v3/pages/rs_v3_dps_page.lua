@@ -99,17 +99,11 @@ local function AbilityColumns()
     }
 end
 
-local function CopyAndSortRows(source, sortState, limit)
-    local rows = {}
-    for _, row in ipairs(type(source) == "table" and source or {}) do
-        local copy = {}
-        for key, value in pairs(row) do copy[key] = value end
-        rows[#rows + 1] = copy
-    end
+local function SortAndCopyVisibleRows(rows, sortState, limit)
     sortState = type(sortState) == "table" and sortState or {}
     local columnId = tostring(sortState.columnId or "")
     local direction = tostring(sortState.direction or "desc")
-    if columnId ~= "" and direction ~= "none" then
+    if #rows>1 and columnId ~= "" and direction ~= "none" then
         local sign = direction == "asc" and 1 or -1
         table.sort(rows, function(a, b)
             local av, bv
@@ -124,9 +118,14 @@ local function CopyAndSortRows(source, sortState, limit)
         end)
     end
     limit = math.max(1, math.floor(tonumber(limit) or #rows))
-    while #rows > limit do rows[#rows] = nil end
-    for index, row in ipairs(rows) do row.rank = index end
-    return rows
+    local visible = {}
+    for index = 1, math.min(limit,#rows) do
+        local copy = {}
+        for key, value in pairs(rows[index]) do copy[key] = value end
+        copy.rank = index
+        visible[index] = copy
+    end
+    return visible
 end
 
 local function PendingRows(projected, metric)
@@ -397,7 +396,7 @@ local function Build(parent, route)
                 if ok ~= true then return false, err end
             end
         end
-        local overview=Feature:GetCombatOverview()
+        local overview=Feature:GetCombatOverview(true)
         if (columnId=="kills" or columnId=="deaths") and not overview.statsAvailable then
             if view then view:SetSortState(self.rankingSort.columnId,self.rankingSort.direction,false) end
             return false,"当前战绩数值未采集"
@@ -453,7 +452,7 @@ local function Build(parent, route)
             pendingSideTable:SetVisible(true)
             pendingBtn:SetText("返回单位明细")
             local projection = Feature:GetProjection({
-                mode = settingsValue.mode, metric = settingsValue.metric, displayRows = settingsValue.displayRows,
+                mode = settingsValue.mode, metric = settingsValue.metric, displayRows = settingsValue.displayRows, liveHealth = true,
             })
             local p = projection.projection or {}
             local sides = type(p.sides) == "table" and p.sides or {}
@@ -482,10 +481,12 @@ local function Build(parent, route)
             SetTableItems(skillKillTargetsTable,{}, "dps:detail:empty")
             return true
         end
+        local killTargetSkillKey=false
+        if self.detailView=="kill_targets" then killTargetSkillKey=self.selectedSkillKillKey end
         local detail = Feature:GetActorDetail({
             mode = self.detailMode, side = (self.selectedRow and self.selectedRow.modeSides[self.detailMode]) or self.selectedSide,
             metric = settingsValue.metric, actorKey = key, limit = 100,
-            actorName=self.selectedRow and self.selectedRow.name,
+            actorName=self.selectedRow and self.selectedRow.name,killTargetSkillKey=killTargetSkillKey,
         })
         local actor = detail and detail.actor or nil
         if actor == nil then
@@ -516,6 +517,10 @@ local function Build(parent, route)
         self.abilityRows=abilityRows
         SetTableItems(abilityTable,abilityRows, "dps:ability:" .. token)
         SetTableItems(counterpartTable,type(detail.counterparts) == "table" and detail.counterparts or {}, "dps:counterpart:" .. token)
+        if self.detailView~="kill_targets" then
+            detailSummary:SetText(summaryText.." · 击杀按本期；点技能看名单")
+            return true
+        end
         local targets,omitted,selectedName={},0,nil
         for _,skill in ipairs(detail.killSkills or {}) do
             if self.selectedSkillKillKey==nil or self.selectedSkillKillKey==skill.key then
@@ -529,12 +534,8 @@ local function Build(parent, route)
         table.sort(targets,function(a,b)if a.kills~=b.kills then return a.kills>b.kills end
             if a.name~=b.name then return a.name<b.name end return a.skillName<b.skillName end)
         SetTableItems(skillKillTargetsTable,targets,"dps:kill_targets:"..token..":"..tostring(self.selectedSkillKillKey))
-        if self.detailView=="kill_targets" then
-            detailSummary:SetText("击杀名单 · "..tostring(actor.name).." · "..tostring(selectedName or "全部技能").." · 当前统计期"
-                ..(omitted>0 and (" · 容量外 "..tostring(omitted).." 次未保留姓名") or ""))
-        else
-            detailSummary:SetText(summaryText.." · 击杀按本期；点技能看名单")
-        end
+        detailSummary:SetText("击杀名单 · "..tostring(actor.name).." · "..tostring(selectedName or "全部技能").." · 当前统计期"
+            ..(omitted>0 and (" · 容量外 "..tostring(omitted).." 次未保留姓名") or ""))
         return true
     end
 
@@ -547,13 +548,13 @@ local function Build(parent, route)
         overviewPanel.table:SetSortState(self.rankingSort.columnId,self.rankingSort.direction,false)
         -- 单人一行的汇总先组合/排序，再按显示行数截取。
         -- 总览名单由 GetCombatOverview 唯一组合；此处只需未确认金额和状态，禁止重复构造四套排行。
-        local projection = Feature:GetProjection({ mode = settingsValue.mode, metric = settingsValue.metric, summaryOnly = true })
+        local projection = Feature:GetProjection({ mode = settingsValue.mode, metric = settingsValue.metric, summaryOnly = true, liveHealth = true })
         local p = projection.projection or {}
         local sides = type(p.sides) == "table" and p.sides or {}
         local sideUnknown = type(sides.unknown) == "table" and sides.unknown or {}
         local unresolved = type(p.unresolved) == "table" and p.unresolved or {}
         local selfOnly=statisticsScope:GetValue()=="self"
-        local overview=Feature:GetCombatOverview()
+        local overview=Feature:GetCombatOverview(true)
         local token=tostring(overview.revision)..":"..tostring(self.rankingSort.columnId)..":"..tostring(self.rankingSort.direction)..":"..self.rankingSide..":"..tostring(settingsValue.displayRows)
         -- 数据版本和排序/过滤均未变化时复用只读列表；不能在 SetItems 的末端才跳过已完成的全量排序。
         if self.overviewRowsToken~=token then
@@ -565,7 +566,7 @@ local function Build(parent, route)
                 end
             end
             totals.actorCount=#candidates
-            self.overviewRows=CopyAndSortRows(candidates,self.rankingSort,settingsValue.displayRows)
+            self.overviewRows=SortAndCopyVisibleRows(candidates,self.rankingSort,settingsValue.displayRows)
             self.overviewTotals,self.overviewTotalRows,self.overviewRowsToken=totals,#candidates,token
         end
         SetTableItems(overviewPanel.table,self.overviewRows,"dps:overview:"..token)
@@ -662,7 +663,7 @@ local function Build(parent, route)
     end
 
     enableBtn.spec.onClick = function()
-        local projection = Feature:GetProjection({})
+        local projection = Feature:GetProjection({summaryOnly=true,liveHealth=true})
         local nextEnabled = not (projection and projection.enabled == true)
         return S.ActionRunner:Run({
             id = "dps.toggle", button = enableBtn, idleText = enableBtn.text, busyText = "处理中…", notify = true,

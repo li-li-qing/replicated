@@ -81,6 +81,10 @@ end
 Test('empty configuration automatically discovers own used skill and shows Native cooldown',function()
     local h=Boot();local C=h.C;local reads,writes=h.reads,h.writes
     assert(C:AcquireConsumer('hud',{automatic=true,skillIds={},mateIds={}}))
+    local bus=h.bus
+    local before=bus.factCategoryFiltered
+    for _,event in ipairs({'SPELL_DAMAGE','SPELL_HEALED','BUFF_APPLIED','SPELL_MISSED'}) do h:Cast(7,'Self',event) end
+    assert(bus.factCategoryFiltered==before+4)
     assert(C:GetHealth().subscribed and h.bus:GetHealth().scope=='self','empty automatic config did not acquire self discovery')
     assert(not C.probeTaskActive and not C.taskActive and h.cdReads==0,'empty discovery polls Native')
     h.remaining[777]=18000;h:Cast(777)

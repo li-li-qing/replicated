@@ -8,6 +8,79 @@ local function Test(name,fn)local ok,e=pcall(fn);if ok then passed=passed+1;prin
 -- 本套件实际验证事件/Scheduler/Renderer，显式选择完整宿主，领域测试默认不变。
 local Host=dofile('tools/rs_pvp_hud_test_host.lua')
 local function Boot(options) options=options or {};options.runtimeHud=true;return Host(options) end
+local function BootAuraNative()
+    local h,S,F=Boot({noRenderer=true})
+    assert(F:_ReleaseAura())
+    dofile('services/rs_aura_observation_v3.lua')
+    assert(F:_AcquireAura())
+    h.auraNative={player=0,target=0}
+    h.auraBaseId={player=1000,target=2000}
+    local call,allowed=S.Api.Call,S.Api.IsCapabilityAllowed
+    local methods={UnitBuffCount=true,UnitBuff=true,UnitDeBuffCount=true,UnitDeBuff=true,
+        UnitHiddenBuffCount=true,UnitHiddenBuff=true}
+    function S.Api:IsCapabilityAllowed(key)
+        if methods[key:match('^X2Unit:(.+)$')] then return true end
+        return allowed(self,key)
+    end
+    function S.Api:Call(host,method,unit,index,...)
+        if methods[method] and h.auraNative[unit]~=nil then
+            h.auraNative[unit]=h.auraNative[unit]+1
+            if method:find('Count',1,true) then return true,method=='UnitBuffCount' and 12 or 0 end
+            return true,{buff_id=h.auraBaseId[unit]+index,name='Buff '..index,iconPath='buff.dds'}
+        end
+        return call(self,host,method,unit,index,...)
+    end
+    return h,S,F
+end
+Test('pure target switches read only fresh target Aura and keep periodic player coverage',function()
+    local h,_,F=BootAuraNative()
+    local at=h.ms
+    for i=1,10 do
+        h.auraBaseId.target=2100+i*20
+        h:Event('TARGET_CHANGED')
+        assert(#F:GetProjection('target')==0,'previous target Aura was not invalidated immediately')
+        h:Step(2)
+        local target=F:GetProjection('target')
+        assert(#target==12 and target[1].id==h.auraBaseId.target+1,'new target Aura missed the fast deadline')
+    end
+    print('PVP_TARGET_AURA switches=10 ms='..(h.ms-at)..' player='..h.auraNative.player..' target='..h.auraNative.target)
+    assert(h.auraNative.player==0 and h.auraNative.target==150,'pure target batch reread player Aura')
+    h:Step(120)
+    local player=F:GetProjection('player')
+    assert(h.auraNative.player==15 and #player==12 and player[1].id==1001,'periodic player Aura did not refresh')
+end)
+Test('buff debuff and equipment edges preserve full Aura when merged with a target switch',function()
+    local h,_,F=BootAuraNative()
+    for i,event in ipairs({'BUFF_UPDATE','DEBUFF_UPDATE','UNIT_EQUIPMENT_CHANGED'}) do
+        h.auraNative.player,h.auraNative.target=0,0
+        h.auraBaseId.player=1200+i*20
+        if i%2==0 then h:Event(event);h:Event('TARGET_CHANGED')
+        else h:Event('TARGET_CHANGED');h:Event(event) end
+        h:Step(2)
+        local player=F:GetProjection('player')
+        assert(h.auraNative.player==15 and h.auraNative.target==15 and player[1].id==h.auraBaseId.player+1,
+            'coalesced '..event..' lost its full Aura refresh or target deadline')
+    end
+end)
+Test('retained target switch captures both sides immediately and only rechecks the target',function()
+    local h,_,F=BootAuraNative()
+    F.managementFreeze={active=true}
+    h:Event('TARGET_CHANGED')
+    assert(h.auraNative.player==15 and h.auraNative.target==15,'retention deferred event-edge Aura')
+    h.auraBaseId.target=3000
+    h:Step(2)
+    assert(h.auraNative.player==15 and h.auraNative.target==30,'target follow-up rescanned the unchanged player or skipped the target')
+    assert(F:GetProjection('target')[1].id==3001,'target data that arrived after the edge was lost')
+end)
+Test('target switch retains an independent pending aura refresh during retention',function()
+    local h,_,F=BootAuraNative()
+    h:Event('BUFF_UPDATE')
+    F.managementFreeze={active=true}
+    h:Event('TARGET_CHANGED')
+    h.auraBaseId.player=3000
+    h:Step(2)
+    assert(h.auraNative.player==30 and h.auraNative.target==30 and F:GetProjection('player')[1].id==3001)
+end)
 Test('continuous aura events cannot erase or postpone weapon invalidation',function()
     local h,S,F=Boot({noRenderer=true});h.weapon='new-weapon.dds'
     h:Event('UNIT_EQUIPMENT_CHANGED')
@@ -16,11 +89,85 @@ Test('continuous aura events cannot erase or postpone weapon invalidation',funct
 end)
 Test('equipment and target events both survive the same coalescing window',function()
     local h,S,F=Boot({noRenderer=true});h.facts.target[8227]=h:Fact(8227);h.weapon='twohand.dds'
+    X2Unit.UnitGearScore=function(_,scope)if scope=='target' then return '19,200' end end
     h:Event('TARGET_CHANGED');h:Event('UNIT_EQUIPMENT_CHANGED');h:Event('BUFF_UPDATE')
     for i=1,6 do h:Step(10)end
     assert(F.laneData.player.mainHand.icon=='twohand.dds','equipment work overwritten')
     assert(F.laneData.target.targetLoadout.weapon.buffId==8227,'target read overwritten')
+    assert(F.laneData.target.gearScore==19200,'target gear score overwritten')
     assert(h.lastAuraForce==true,'event edge reused old snapshot')
+end)
+Test('target-only event refreshes only target gear score',function()
+    local h,_,F=Boot({noRenderer=true})
+    local playerScoreReads=0
+    X2Unit.UnitGearScore=function(_,scope)
+        if scope=='target' then return '19,200' end
+        playerScoreReads=playerScoreReads+1
+        return 18200
+    end
+    -- 周期装分已经到期，但 200ms 装备任务尚未触发。
+    local previousScoreAt=h.ms-1000
+    F.lastGearScoreAt=previousScoreAt
+    local reads=h.itemReads
+    h:Event('TARGET_CHANGED');h:Step(2)
+    local target=F:GetPlatesProjection('target')
+    assert(target.gearScore and target.gearScore.value=='19200','new target score missing')
+    assert(h.itemReads==reads,'target-only event reread equipped slots')
+    assert(playerScoreReads==0 and F.lastGearScoreAt==previousScoreAt,'target-only event advanced periodic scores')
+    for i=1,14 do h:Step(16) end
+    assert(playerScoreReads==1 and F.laneData.player.gearScore==18200,'periodic player score did not recover')
+end)
+Test('target batch stops when aura publication releases its last consumer',function()
+    local h,S,F=Boot({noRenderer=true})
+    local targetScoreReads=0
+    X2Unit.UnitGearScore=function(_,scope)
+        if scope=='target' then targetScoreReads=targetScoreReads+1;return 19200 end
+    end
+    S.Events:SubscribeInternal('v3.buff_display.updated',{},function(_,reason)
+        if reason=='event_batch' then assert(F:ReleaseConsumer('test:observer')) end
+    end)
+    h:Event('TARGET_CHANGED');h:Step(2)
+    assert(F.consumerCount==0,'fixture did not release the last consumer')
+    assert(targetScoreReads==0 and next(F.laneData.target)==nil,'stopped batch continued reading target gear score')
+end)
+Test('gear score read cannot publish an invalidated target in either event batch',function()
+    for _,withEquipment in ipairs({false,true}) do
+        local h,S,F=Boot({noRenderer=true})
+        local newTarget,published=false,0
+        X2Unit.UnitGearScore=function(_,scope)
+            if scope~='target' then return end
+            if newTarget then return 18200 end
+            newTarget=true
+            h:Event('TARGET_CHANGED')
+            return 19200
+        end
+        S.Events:SubscribeInternal('v3.buff_display.plates.updated',{},function(_,reason)
+            if reason=='equipment' then published=published+1 end
+        end)
+        h:Event('TARGET_CHANGED')
+        if withEquipment then h:Event('UNIT_EQUIPMENT_CHANGED') end
+        h:Step(2)
+        assert(newTarget,'fixture did not change target during the native read')
+        assert(F.laneData.target.gearScore==nil and published==0,'invalidated score published')
+        h:Step(2)
+        assert(F.laneData.target.gearScore==18200 and published==1,'replacement target batch did not publish')
+    end
+end)
+Test('target batch cannot resume distance work after a plates listener restarts demand',function()
+    local h,S,F=Boot({noRenderer=true})
+    local distanceReads,restarted=0,false
+    X2Unit.UnitGearScore=function(_,scope)if scope=='target' then return 19200 end end
+    X2Unit.UnitDistance=function()distanceReads=distanceReads+1;return 20 end
+    S.Events:SubscribeInternal('v3.buff_display.plates.updated',{},function(_,reason)
+        if reason~='equipment' or restarted then return end
+        assert(F:ReleaseConsumer('test:observer'))
+        assert(F:AcquireConsumer('test:observer'))
+        restarted=true
+        distanceReads=0
+    end)
+    h:Event('TARGET_CHANGED');h:Step(2)
+    assert(restarted and F.consumerCount==1,'fixture did not restart demand')
+    assert(distanceReads==0 and F.laneData.target.distance==nil,'old batch resumed after demand restarted')
 end)
 Test('target invalidation removes all previous identity facts before the next sample',function()
     local h,S,F=Boot({noRenderer=true})
@@ -112,6 +259,38 @@ Test('position-only frames have two native projections and no data queries',func
     for i=1,100 do h.points.player[1]=350+i;h.points.target[1]=850-i;F:PositionTick()end
     assert(h.projectionReads-before==200 and h.scans==scans and h.itemReads==items)
     assert(P.motionMetrics.contentBuilds==builds)
+end)
+Test('motion keeps frame anchors and verifies unchanged root visibility at bounded intervals',function()
+    local h,S,F,P=Boot()
+    F.laneData.target.class={name='Role',icon='role.dds'};P:VisualTick();F:PositionTick()
+    local player,target=P.pools.player.root,P.pools.target.root
+    local ensure,calls=S.UI.EnsureVisible,0
+    S.UI.EnsureVisible=function(self,widget,visible,...)
+        if widget==player or widget==target then calls=calls+1 end
+        return ensure(self,widget,visible,...)
+    end
+    local x=P.pools.target.screenX
+    local reads=h.projectionReads
+    for i=1,120 do
+        local p=h.points.target
+        p[1]=p[1]+1;h.ms=h.ms+16;F:PositionTick()
+    end
+    assert(h.projectionReads-reads==240 and P.pools.target.screenX==x+120,'motion lost same-frame position')
+    print('BUFF_MOTION_VISIBILITY frames=120 rootChecks='..calls..' nativeProjections='..(h.projectionReads-reads))
+    assert(calls<=18,'unchanged root requested visibility every frame: '..calls)
+    h.points.target=nil;F:PositionTick()
+    assert(not target.shown and player.shown,'invalid anchor did not hide in the current frame')
+    local recover={900,350,1};h.points.target=recover
+    local reject=true
+    S.UI.EnsureVisible=function(self,widget,visible,...)
+        if widget==target and visible and reject then reject=false;return false,false,'rejected' end
+        return ensure(self,widget,visible,...)
+    end
+    F:PositionTick();assert(not target.shown,'fixture did not reject show')
+    F:PositionTick();assert(target.shown,'failed show waited for periodic verification')
+    target:Show(false)
+    h.ms=h.ms+250;F:PositionTick()
+    assert(target.shown,'native drift was not repaired')
 end)
 Test('raw viewport clamp is applied once to the group not separately to children',function()
     local h,S,F,P=Boot();F.laneData.target.class={name='Role',icon='role.dds'};P:VisualTick();h.scale=2;h.width=2560;h.height=1440;h.ms=h.ms+251

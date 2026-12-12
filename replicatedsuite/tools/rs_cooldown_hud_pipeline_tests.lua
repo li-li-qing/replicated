@@ -147,5 +147,115 @@ Test('clear all removes active own and mate cooldowns from the HUD while keeping
     h:Advance();assert(#h:VisibleCooldowns()==0,'old service facts reappeared as tracked HUD cooldowns')
     assert(h.F:GetSettingsProjection().components.cooldowns.enabled==true,'clear disabled the cooldown display policy')
 end)
+Test('simultaneous probe, countdown and expiry refresh the HUD once in the same call',function()
+    local h=Boot()
+    local ids={24326,37493,38130,39036,50867,9002021,32211,37172}
+    for _,id in ipairs(ids) do assert(h.F:SetTrackedCooldownId(id,'skill',true)) end
+    h:Advance()
+    local batches,rowsCopied,changes,lastRevision=0,0,0,h.C.revision
+    local read=h.C.GetActiveRows
+    function h.C:GetActiveRows()
+        local rows,revision=read(self)
+        batches=batches+1;rowsCopied=rowsCopied+#rows
+        return rows,revision
+    end
+    h.S.Events:SubscribeInternal('v3.cooldown.updated',{},function(_,key,revision)
+        assert(key:match('^skill:') and revision==lastRevision+1)
+        lastRevision=revision;changes=changes+1
+    end)
+    for _,id in ipairs(ids) do h.remaining[id]=60500 end
+    assert(h.C:ProbeReady('burst',32))
+    local probeBatches=batches
+    assert(#h.F.laneData.player.cooldownRows==#ids)
+    batches,rowsCopied=0,0
+    for tick=1,600 do
+        local remaining=60500-tick*100
+        for _,id in ipairs(ids) do h.remaining[id]=remaining end
+        assert(h.C:Refresh('burst'))
+        local projected=h.F.laneData.player.cooldownRows
+        assert(#projected==#ids)
+        for _,row in ipairs(projected) do assert(row.remainingMs==remaining and row.authority=='LocalNative') end
+    end
+    local activeBatches,activeCopies=batches,rowsCopied
+    assert(h.C:Refresh('unchanged'));assert(batches==activeBatches)
+    for _,id in ipairs(ids) do h.remaining[id]=0 end
+    assert(h.C:Refresh('expire'))
+    print(('COOLDOWN_BURST probe=%d ticks=600 snapshots=%d rows=%d expiry=%d events=%d'):format(
+        probeBatches,activeBatches,activeCopies,batches-activeBatches,changes))
+    assert(probeBatches==1 and activeBatches==600 and activeCopies==4800 and batches-activeBatches==1)
+    assert(changes==602*#ids and #h.F.laneData.player.cooldownRows==0 and not h.C.taskActive)
+end)
+Test('moving targets and simultaneous cooldowns keep live Buffs and exact combat totals',function()
+    local h=Boot()
+    local S,F=h.S,h.F
+    local settings={mode='PVP',side='friendly',metric='damage',alwaysShowSelf=true}
+    S.Features.DPS={enabled=true,GetSettings=function() return settings end,IsBossName=function() return false end}
+    S.Services.UnitIdentityV3={IsPlayerIdentityReady=function() return true end,IsPlayerName=function(_,n) return n=='Self' end}
+    dofile('core/rs_reuse.lua')
+    dofile('services/rs_combat_relation_v3.lua')
+    dofile('features/combat/dps/rs_dps_domain.lua')
+    local domain=S.Features.DPS.Domain
+    local ids={24326,37493,38130,39036,50867,9002021,32211,37172}
+    for _,id in ipairs(ids) do h.remaining[id]=30000;assert(F:SetTrackedCooldownId(id,'skill',true)) end
+    local saved={}
+    for i=1,400 do saved[i]=100000+i end
+    F.State.settings.tracked.target.buff=saved
+    F.State.settings.headShowAll=false
+    F:InvalidateSettingsCache()
+    h:Advance()
+    local frames=arg and arg[1]=='--soak' and 112500 or 250
+    local pool=h.P.pools.target
+    local switches,switchFrame,maxBuffFrames,aligned,sequence=0,0,0,0,0
+    local heapSamples={}
+    local effectId,enemy
+    local function Combat(source,target,kind,amount)
+        sequence=sequence+1
+        assert(domain:OnCombatFact({sourceName=source,targetName=target,sourceKind='PLAYER',targetKind='PLAYER',
+            category=kind,kind=kind=='heal' and 'heal' or 'spell_damage',rawAbilityId=111,abilityName='test',
+            amount=amount,receivedAt=h.ms,sequence=sequence}))
+    end
+    for frame=1,frames do
+        if (frame-1)%25==0 then
+            assert(switchFrame==0,'previous target never appeared')
+            switches=switches+1;switchFrame=frame
+            enemy='enemy'..(switches%96)
+            effectId=100001+((switches-1)%32)*12
+            local untracked=200000+switches
+            h.facts.target={[untracked]=h:Fact(untracked)}
+            for i=0,11 do h.facts.target[effectId+i]=h:Fact(effectId+i) end
+            h:Event('TARGET_CHANGED')
+            assert(not pool.root.shown,'retired target still visible')
+        end
+        h.points.target[1]=640+math.abs(frame%160-80)
+        for _,id in ipairs(ids) do h.remaining[id]=30000-(frame*16)%30000 end
+        Combat('Self',enemy,'damage',31);Combat('Self',enemy,'damage',31)
+        if frame%4==0 then Combat('Healer','Self','heal',17) end
+        h:Step(16)
+        if pool.root.shown then
+            assert(pool.icons[1].root.shown and pool.icons[1].icon.texture=='buff'..effectId..'.dds','stale target icon')
+            if switchFrame>0 then
+                for i=1,12 do
+                    assert(pool.icons[i].root.shown and pool.icons[i].icon.texture=='buff'..(effectId+i-1)..'.dds')
+                end
+                maxBuffFrames=math.max(maxBuffFrames,frame-switchFrame+1)
+                switchFrame=0
+            end
+            if pool.screenX==math.floor(h.points.target[1]+pool.offsetX+.5) then aligned=aligned+1 end
+        end
+        -- 仅在离线长测中对齐采样条件，记录回收后的 Lua 堆。
+        if frame==18750 or frame==56250 or frame==112500 then
+            collectgarbage('collect')
+            heapSamples[#heapSamples+1]=('%.1f'):format(collectgarbage('count'))
+        end
+    end
+    local damage=domain:GetProjection(settings).totals.damage
+    local healing=domain.healing.friendly.heal
+    print(('MIXED_PVP frames=%d switches=%d buff_frames=%d aligned_frames=%d events=%d damage=%d healing=%d'):format(
+        frames,switches,maxBuffFrames,aligned,domain.events,damage,healing))
+    if #heapSamples>0 then print('MIXED_PVP_HEAP minutes=5,15,30 kib='..table.concat(heapSamples,',')) end
+    assert(switchFrame==0 and maxBuffFrames==1 and aligned==frames)
+    assert(domain.events==sequence and domain.pendingCount==0 and damage==frames*62 and healing==math.floor(frames/4)*17)
+    assert(#h:VisibleCooldowns()==8,'cooldowns disappeared during switches')
+end)
 print(string.format('cooldown HUD pipeline tests: %d passed, %d failed',passed,failed))
 if failed>0 then os.exit(1)end

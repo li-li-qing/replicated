@@ -55,6 +55,105 @@ local function Boot()
     return h
 end
 local victim='Зачемтыхрюкнул'
+Test('staggered death notices consume due victims without scanning the pending map',function()
+    local h=Boot();local state=h.A.metrics.kills.state
+    local start=h.now
+    for i=1,200 do
+        h.now=start+i
+        h:Damage('V'..i);h.bus:_OnDeathNotice('V'..i)
+    end
+    h:Death('V100');h:Death('V200')
+    local oldPairs=pairs
+    local scans=0
+    pairs=function(t) if t==state.notices then scans=scans+1 end;return oldPairs(t) end
+    local ok,err=pcall(function()
+        h:Advance(1301);assert(state.noticeCount==197 and state.firstNotice.name=='V2')
+        h:Advance(50);assert(state.firstNotice.name=='V52')
+        h:Advance(300);assert(state.noticeCount==0 and not state.firstNotice and not state.lastNotice)
+    end)
+    pairs=oldPairs
+    assert(ok,err);assert(scans==0 and h.F.PersonalHistory.state.totals.kills==2)
+end)
+Test('full recent-target cache evicts oldest without visiting every retained target',function()
+    local h=Boot();local C=h.F.MetricCommon
+    local visits=0
+    local each=C.QueueEach
+    C.QueueEach=function(self,queue,callback)return each(self,queue,function(...)visits=visits+1;return callback(...)end)end
+    if C.QueueFind then
+        local find=C.QueueFind
+        C.QueueFind=function(self,queue,predicate)return find(self,queue,function(...)visits=visits+1;return predicate(...)end)end
+    end
+    for i=1,512 do h:Damage('Target'..i)end
+    visits=0;h:Damage('Target513')
+    local state=h.A.metrics.kills.state
+    assert(state.targetCount==512 and state.targets.Target1==nil and state.targets.Target513)
+    assert(visits<=1,'eviction inspected '..visits..' entries after filling the target cache')
+    for i=514,1600 do h:Damage('Target'..i)end
+    local count=0;for _ in pairs(state.targets)do count=count+1 end
+    assert(count==512 and state.targetCount==512 and state.targets.Target1088==nil and state.targets.Target1089)
+end)
+
+Test('death churn keeps the full recent-target capacity available for new hits',function()
+    local h=Boot();local C=h.F.MetricCommon;local state=h.A.metrics.kills.state
+    for i=1,511 do h:Damage('Resident'..i) end
+    for i=1,512 do local name='Transient'..i;h:Damage(name);h:Death(name) end
+    assert(state.targetCount==511 and state.targets.Resident1 and not state.targets.Transient512)
+    local visits=0
+    local find=C.QueueFind
+    if find then
+        C.QueueFind=function(self,queue,predicate)
+            return find(self,queue,function(row)visits=visits+1;return predicate(row)end)
+        end
+    end
+    for i=1,1000 do h:Damage('Next'..i) end
+    local actual=0;for _ in pairs(state.targets) do actual=actual+1 end
+    print('RECENT_TARGET_CHURN new=1000 queueVisits='..visits..' tracked='..actual)
+    assert(visits==0 and state.targets.Resident1==nil,'dead queue slots pinned old targets or caused scans')
+    assert(actual==512 and state.targetCount==512 and not state.targets.Next488 and state.targets.Next489 and state.targets.Next1000)
+    for i=489,1000 do assert(state.targets['Next'..i],'recent FIFO target was discarded') end
+    assert(h.F:GetPersonalHistoryProjection().totals.kills==512,'churn changed confirmed kill totals')
+end)
+
+Test('a dead target re-enters at the tail and fresh damage permits a second confirmed kill',function()
+    local h=Boot();h.bus._StartGlobalBridge=function()return true end
+    assert(h.F.Commands:SetCollectionScope('all'))
+    local state=h.A.metrics.kills.state
+    h:Damage('Oldest');h:Damage('Return');h:Damage('BeforeReturn')
+    local old=assert(state.targets.Return)
+    h:Death('Return');assert(not state.targets.Return)
+    h:Advance(1500);h:Damage('Return')
+    assert(state.targets.Return~=old and state.targets.Return.lastDamageAt==h.now)
+    h:Damage('Oldest') -- 更新伤害证据不能延后既有目标的插入次序。
+    for i=1,510 do h:Damage('Filler'..i) end
+    assert(state.targetCount==512 and not state.targets.Oldest and state.targets.BeforeReturn and state.targets.Return)
+    h:Damage('Boundary');assert(not state.targets.BeforeReturn and state.targets.Return)
+    h:Death('Return');h:Death('Return')
+    local kills=h.F:GetPersonalHistoryProjection().totals.kills
+    local report=h.F:DescribeDiagnosticDetail().kills.counters
+    assert(kills==2 and report.kill_credited==2 and report.duplicate_death==1 and not state.targets.Return)
+    local ranking=h.A:GetMetricProjection('kills',{valueKey='deaths',includeZero=true})
+    for _,row in ipairs(ranking.rows) do if row.name=='Return' then assert(row.deaths==2);return end end
+    error('missing returning victim')
+end)
+
+Test('death finalization cannot remove a replacement target inserted by synchronous history work',function()
+    local h=Boot();local state=h.A.metrics.kills.state
+    h:Damage('Return');local captured=assert(state.targets.Return)
+    local history=h.F.PersonalHistory
+    local original=history.Record
+    local replacement
+    function history:Record(delta,...)
+        if delta.kills==1 then
+            for i=1,512 do h:Damage('Nested'..i) end
+            h:Damage('Return');replacement=assert(state.targets.Return)
+        end
+        return original(self,delta,...)
+    end
+    h:Death('Return')
+    assert(replacement~=nil and replacement~=captured and state.targets.Return==replacement)
+    assert(state.targetCount==512 and not state.targets.Nested1 and h.F:GetPersonalHistoryProjection().totals.kills==1)
+end)
+
 local function ExportReport(h)
     local summary,err,text=h.S.ModuleDiagnosticsHub:BuildReport('combat_stats',{detailed=true})
     assert(summary,err);return assert(text,'detailed TXT unavailable')
@@ -369,6 +468,38 @@ end)
 local function WarKill(h,name,count,mode)
     h.bus:_OnKillNotice('UNIT_KILL_STREAK',{killerName='Self',victimName=name,killerKillStreak=count,gameType=mode or 5})
 end
+Test('kill-only attacks retain each hit without full metric dispatch or first-hit profile sampling',function()
+    local h=Boot();local metric=h.A:GetMetric('kills')
+    dofile('features/combat/dps/rs_dps_store.lua');dofile('features/combat/dps/rs_dps_feature.lua');dofile('features/combat/dps/rs_dps_domain.lua')
+    local dps=h.S.Features.DPS
+    assert(dps:Initialize());assert(dps.Commands:SetTrackingEnabled('damage',false));assert(dps.Commands:SetTrackingEnabled('healing',false))
+    assert(not h.A.activeMetrics.personal_history and not h.A.activeMetrics.dps_core)
+    local full,evidence,samples=0,0,0
+    local onFact,onDamage=metric.OnFact,metric.OnDamageEvidence
+    function metric:OnFact(fact,...)
+        if fact.category=='damage' then full=full+1 end
+        return onFact(self,fact,...)
+    end
+    function metric:OnDamageEvidence(...) evidence=evidence+1;return onDamage(self,...) end
+    h.F.ScheduleSystemKillEvidence=function() samples=samples+1 end
+    local writes=h.writes
+    for i=1,400 do h.now=h.now+1;h:Damage('Victim'..(i%25)) end
+    assert(full==0 and evidence==400 and h.writes==writes and samples==0)
+    local ledger=metric.state.targets.Victim0
+    assert(metric.state.targetCount==25 and ledger.lastDamageAt==h.now and ledger.selfDamageObserved)
+    WarKill(h,'Victim0',1);WarKill(h,'Victim0',1)
+    h.now=h.now+2000;h:Damage('Victim0');WarKill(h,'Victim0',1)
+    assert(h.F:GetPersonalHistoryProjection().totals.kills==2 and samples>0)
+    local otherHits=0
+    assert(h.A:RegisterMetric({id='extra_damage',order=150,factCategories={'damage'},OnFact=function() otherHits=otherHits+1 end}))
+    assert(h.A:AcquireConsumer('extra',{metrics={'extra_damage'}}))
+    h:Damage('Mixed')
+    assert(full==1 and otherHits==1 and metric.state.targets.Mixed)
+    assert(h.A:ReleaseConsumer('extra'))
+    h:Damage('Solo')
+    assert(full==1 and otherHits==1 and evidence==402 and metric.state.targets.Solo)
+    assert(h.A.metricErrors==0 and h.bus.callbackErrors==0)
+end)
 Test('wild kill notices preserve the two native auxiliary parameters as evidence only',function()
     local h=Boot();local seen={}
     assert(h.bus:Subscribe(seen,function(_,fact)
@@ -553,17 +684,109 @@ end)
 Test('honor pairing ledgers are bounded and explicit overflow never creates extra kills',function()
     local h=Boot()
     for i=1,300 do WarKill(h,'Victim'..i,i) end
+    local state=h.A:GetMetric('kills').state
+    assert(state.explicitReceipts.count==256)
     for i=1,300 do h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84) end
     h:Advance(1600)
     assert(h.F:GetPersonalHistoryProjection().totals.kills==300,'overflow lost deduplication and added honor twice')
-    local state=h.A:GetMetric('kills').state
-    assert(#state.honorReceipts<=256 and #state.explicitReceipts<=256)
+    assert(state.explicitReceipts.count==0 and state.honorReceipts.count==0)
+end)
+-- 通过行上的时间字段读数区分“读队头”和“扫描所有保留行”，不依赖机器计时。
+local function CountReceiptTimeReads(queue)
+    local reads=0
+    local row=queue.first
+    while row do
+        local at,dueAt=row.at,row.dueAt
+        row.at,row.dueAt=nil,nil
+        setmetatable(row,{__index=function(_,key)
+            if key=='at' then reads=reads+1;return at end
+            if key=='dueAt' then reads=reads+1;return dueAt end
+        end})
+        row=row.next
+    end
+    return function()return reads end
+end
+Test('dense explicit kills match honor in order with bounded reads per receipt',function()
+    local h=Boot();local queue=h.A:GetMetric('kills').state.explicitReceipts
+    for i=1,200 do WarKill(h,'Burst'..i,i) end
+    assert(queue.count==200)
+    local reads=CountReceiptTimeReads(queue)
+    WarKill(h,'Burst201',201)
+    assert(reads()<=4,'one new kill traversed older receipts')
+    for i=1,201 do
+        h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84)
+        assert(queue.count==201-i)
+    end
+    local total=h.F:GetPersonalHistoryProjection().totals
+    assert(total.kills==201 and total.honorParticipations==201 and h.A:GetMetricProjection('kills').rows[1].kills==201)
+    assert(reads()<=201*6,'matching revisited older receipts')
+    print('EXPLICIT_HONOR_BURST matched=201 storedTimeReads='..reads())
+end)
+Test('staggered honor deadlines visit only due receipts and accept late attribution',function()
+    local h=Boot();local queue=h.A:GetMetric('kills').state.honorReceipts;local start=h.now
+    for i=1,200 do
+        h.now=start+i
+        h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84)
+    end
+    assert(queue.count==200)
+    local reads=CountReceiptTimeReads(queue)
+    h:Advance(start+1501-h.now)
+    assert(h.F:GetPersonalHistoryProjection().totals.kills==1 and reads()<=12,'first deadline visited future rewards')
+    local firstReads=reads()
+    h:Advance(200)
+    for i=1,200 do WarKill(h,'Late'..i,i) end
+    local actor=h.A:GetMetricProjection('kills').rows[1]
+    assert(actor.kills==200 and actor.honorAssistedKills==0 and queue.count==0 and h.F:GetPersonalHistoryProjection().totals.kills==200)
+    print('STAGGERED_HONOR pending=200 firstDeadlineTimeReads='..firstReads)
+end)
+Test('out-of-order timestamps pair eligible receipts in arrival order and settle the remainder',function()
+    local h=Boot();local q=h.A:GetMetric('kills').state.honorReceipts
+    for _,at in ipairs({1100,1300,1050}) do
+        h.now=at;h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84)
+    end
+    h.now=1150;WarKill(h,'FirstEligible',1)
+    assert(q.count==2 and q.first.at==1300 and q.last.at==1050)
+    h:Advance(1450)
+    assert(q.first.settled~=true and q.last.settled and h.F:GetPersonalHistoryProjection().totals.kills==2)
+    h:Advance(200);WarKill(h,'LateSecond',2);WarKill(h,'LateThird',3)
+    assert(q.count==0 and h.F:GetPersonalHistoryProjection().totals.kills==3 and h.A:GetMetricProjection('kills').rows[1].kills==3)
+end)
+Test('one clock reversal does not leave a continuously occupied queue scanning in disorder',function()
+    local h=Boot();local q=h.A:GetMetric('kills').state.honorReceipts
+    for i=1,180 do
+        h.now=i==1 and 1100 or 1050+i
+        h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84)
+    end
+    WarKill(h,'Oldest',1)
+    assert(q.count==179 and q.first.at==1052)
+    local reads=CountReceiptTimeReads(q)
+    for i=1,10 do h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84) end
+    assert(reads()<80,'expired inversion kept all remaining receipts on the slow path: '..reads())
+    h:Advance(1600)
+    assert(h.F:GetPersonalHistoryProjection().totals.kills==190)
 end)
 Test('a starved scheduler does not lose a pending reward when a new reward arrives',function()
     local h=Boot();h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84)
     h.now=h.now+9000;h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84)
     h:Advance(0);assert(h.F:GetPersonalHistoryProjection().totals.kills==1,'expired pending reward was pruned before settlement')
     h:Advance(1600);assert(h.F:GetPersonalHistoryProjection().totals.kills==2)
+end)
+Test('a stalled scheduler retains expired rewards without scanning them for each new kill',function()
+    local h=Boot();local q=h.A:GetMetric('kills').state.honorReceipts
+    for i=1,160 do h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84) end
+    local reads=CountReceiptTimeReads(q)
+    local start=h.now;h.now=start+9000
+    for i=1,50 do
+        h.A:_OnNativeEvent('PLAYER_HONOR_POINT_CHANGED_IN_HPW',84);WarKill(h,'New'..i,i)
+    end
+    assert(q.count==160 and reads()<1500,'every fresh kill scanned the stalled backlog: '..reads())
+    print('STALLED_HONOR retained=160 newKills=50 storedTimeReads='..reads())
+    -- 时钟回退时先到的旧凭据重新落在八秒内，仍须配对；随后一次性补齐剩余荣誉。
+    h.now=start+7000;WarKill(h,'WithinWindow',51)
+    assert(q.count==159)
+    h:Advance(2000)
+    local actor=h.A:GetMetricProjection('kills').rows[1]
+    assert(actor.kills==210 and actor.honorAssistedKills==159 and h.F:GetPersonalHistoryProjection().totals.kills==210)
 end)
 Test('paired honor repairs failed history persistence without adding a second live kill',function()
     local h=Boot();local p=h.S.Persistence;local mark=p.MarkDirty

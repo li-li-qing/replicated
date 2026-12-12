@@ -32,6 +32,21 @@ local function BuildTrackedIndex(settings)
     end
     return index
 end
+function F.HasTrackedStatus(index, id)
+    return (index.buff and index.buff[id] == true) or (index.debuff and index.debuff[id] == true)
+        or (index.auto and index.auto[id] == true)
+end
+
+-- Auto 保存追踪范围；证据不足时，只有方向一致的显式选择能补足展示类别。
+function F.ResolveTrackedStatusCategory(index, id, category)
+    if category == "buff" or category == "debuff" then return category end
+    local buff = index.buff and index.buff[id] == true
+    local debuff = index.debuff and index.debuff[id] == true
+    if buff and not debuff then return "buff" end
+    if debuff and not buff then return "debuff" end
+    return "unknown"
+end
+
 -- 头顶图标与表格行的紧凑时间格式，输入 timeLeft 为毫秒。
 -- ≥60s 显示 M.SS.cc，例如 1.20.10 表示1分20秒10厘秒；<60s 显示 S.c，例如 10.0 表示10秒0厘秒；nil 显示 --。
 local function FormatCompactTime(ms)
@@ -81,9 +96,7 @@ function F.ProjectStatusMap(statusMap, meta, settings, scope, limit, trackedInde
             -- 虽然 HUD 白名单正确但管理语义错误。兼容旧纯函数调用：没有嵌套 scope 时回退旧平面索引。
             local scopedTracked = (scope == "player" or scope == "target") and trackedIndex[scope] or nil
             scopedTracked = type(scopedTracked) == "table" and scopedTracked or trackedIndex
-            local tracked = (scopedTracked.buff ~= nil and scopedTracked.buff[idNum] == true)
-                or (scopedTracked.debuff ~= nil and scopedTracked.debuff[idNum] == true)
-                or (scopedTracked.auto ~= nil and scopedTracked.auto[idNum] == true)
+            local tracked = F.HasTrackedStatus(scopedTracked, idNum)
             rows[#rows + 1] = {
                 key = tostring(scope or "unit") .. ":" .. tostring(id), id = idNum,
                 name = tostring(entry.name or id), iconPath = tostring(entry.iconPath or ""),
@@ -109,30 +122,44 @@ function F.ProjectStatusMap(statusMap, meta, settings, scope, limit, trackedInde
     }
 end
 
+-- 身份筛选与槽位上限同时用于投影和变更判断，保证排序边界上的短状态同帧进入 HUD。
+function F.StatusHudRowVisible(tracked, source, showAll)
+    return tracked == true or (showAll == true and source ~= "hidden")
+end
+function F.StatusHudIconLimit(component)
+    local perRow = math.max(1, math.min(16, math.floor(tonumber(component and component.maxPerRow) or 8)))
+    local maxRows = math.max(1, math.min(4, math.floor(tonumber(component and component.maxRows) or 2)))
+    return perRow * maxRows
+end
+
 -- laneData 提供 Aura、距离、职业、装分、装备和施法事实；只投影启用组件及有界追踪行。
 -- headShowAll 可放行普通未追踪状态，Hidden 始终需要显式白名单。
-local function BoundedTracked(rows, settings, category, trackedIndex, scope)
+local function BoundedTracked(rows, settings, category, trackedIndex, scope, mode)
     rows = type(rows) == "table" and rows or {}
     trackedIndex = type(trackedIndex) == "table" and trackedIndex or BuildTrackedIndex(settings)
     local component = type(settings.components) == "table" and settings.components[category == "debuff" and "debuffs" or "buffs"] or nil
     component = type(component) == "table" and component or {}
+    local forHud = mode == true or mode == "hud"
+    if forHud and component.enabled == false then return {} end
     -- 标准容量来自可见组件的行几何，禁止另建 headMaxIcons 权威；渲染器和投影共用同一数据。
-    local perRow = math.max(1, math.min(16, math.floor(tonumber(component.maxPerRow) or 8)))
-    local maxRows = math.max(1, math.min(4, math.floor(tonumber(component.maxRows) or 2)))
-    local maxIcons = math.min(64, perRow * maxRows)
+    local maxIcons = F.StatusHudIconLimit(component)
     local out = {}
     local showAll = settings.headShowAll == true
+    local scoped = (scope=="player" or scope=="target") and trackedIndex[scope] or nil
+    scoped = type(scoped)=="table" and scoped or trackedIndex
     for _, row in ipairs(rows) do
         local idNum = math.floor(tonumber(row.id) or 0)
-        -- HUD 白名单同时接受 Auto；lane 分流仍由真实分类决定，不能把 unknown 塞入 Buff。
-        local scoped = (scope=="player" or scope=="target") and trackedIndex[scope] or nil
-        scoped = type(scoped)=="table" and scoped or trackedIndex
-        local isTracked = (scoped[category] ~= nil and scoped[category][idNum] == true)
-            or (scoped.auto ~= nil and scoped.auto[idNum] == true)
-        local hiddenSource = row.detectionSource == "hidden"
-        if isTracked == true or (showAll == true and hiddenSource ~= true) then
-            local copy = {}
-            for key, value in pairs(row) do copy[key] = value end
+        -- 范围选择保留旧配置，状态类别由上游投影统一决定。
+        local isTracked = F.HasTrackedStatus(scoped, idNum)
+        if F.StatusHudRowVisible(isTracked, row.detectionSource, showAll) then
+            local copy
+            if forHud then
+                copy = {id=row.id, iconPath=row.iconPath, stack=row.stack, timeText=row.timeText}
+                if mode == "hud" then copy.gradeIconPath = row.gradeIconPath end
+            else
+                copy = {}
+                for key, value in pairs(row) do copy[key] = value end
+            end
             out[#out + 1] = copy
             if #out >= maxIcons then break end
         end
@@ -209,19 +236,26 @@ function F.ProjectDynamicPlates(laneData)
     return out
 end
 
-function F.ProjectPlates(laneData, settings, trackedIndex, scope)
+function F.ProjectPlates(laneData, settings, trackedIndex, scope, mode)
     laneData, settings = type(laneData) == "table" and laneData or {}, type(settings) == "table" and settings or {}
-    local components = CopyComponents(settings.components)
+    -- 文字刷新不需要装备、施法或几何副本；完整投影仍返回独立配置与事实。
     -- Feature 已维护 O(1) trackedIndex 时直接复用，
     -- 避免 50ms HUD 刷新反复复制/遍历最多 2048 个追踪 ID；纯函数调用仍可省略第三参
     -- 并从 settings.tracked 构建，保持旧 acceptance/调用方兼容。
     trackedIndex = type(trackedIndex) == "table" and trackedIndex or BuildTrackedIndex(settings)
-    local out = { components = components, buffs = {}, debuffs = {}, cooldowns = {} }
+    local out = {
+        buffs = BoundedTracked(laneData.buffRows, settings, "buff", trackedIndex, scope, mode),
+        debuffs = BoundedTracked(laneData.debuffRows, settings, "debuff", trackedIndex, scope, mode),
+    }
+    if mode == true then return out end
+    -- 正式 HUD 已持有当前层的布局。管理和校准调用仍获取完整且独立的配置副本。
+    local components = type(settings.components) == "table" and settings.components or {}
+    if mode ~= "hud" then out.components = CopyComponents(components) end
+    out.cooldowns = {}
     local dynamic=F.ProjectDynamicPlates(laneData)
     out.distance,out.cast=dynamic.distance,dynamic.cast
     if out.distance==nil and type(settings.placement)=='table'and settings.placement.mode=='fixed'then out.distance={value='--m',unknown=true}end
-    out.buffs = BoundedTracked(laneData.buffRows, settings, "buff", trackedIndex, scope)
-    out.debuffs = BoundedTracked(laneData.debuffRows, settings, "debuff", trackedIndex, scope)
+
     -- 只复制 CooldownObservationV3 已确认处于 CD 的本机行，不以 expectedSec 推算，也不复制到 target。
     if scope == "player" and type(laneData.cooldownRows) == "table" then
         local cfg = type(components.cooldowns) == "table" and components.cooldowns or {}

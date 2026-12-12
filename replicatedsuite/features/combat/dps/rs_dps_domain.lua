@@ -12,6 +12,7 @@ local U = S.Utils
 local function NowMs() return math.max(0, tonumber(S.NowMs and S.NowMs()) or 0) end
 local function Trim(value) return U and U.Trim and U.Trim(value) or (tostring(value or ""):match("^%s*(.-)%s*$") or "") end
 local function Relation() return S.Services and S.Services.CombatRelationV3 or nil end
+local function RecordRelationFact(relation, fact) return relation:RecordCombatFact(fact) end
 local function ProxyCatalog() return S.Data and S.Data.CombatSourceProxyCatalog or nil end
 
 local A = {
@@ -58,6 +59,7 @@ A.Const = {
 
 local MODES = { "PVP", "PVE" }
 local SIDES = { friendly = "friendly", enemy = "enemy", unknown = "unknown" }
+local OVERVIEW_MAX_ROWS = 512
 
 -- 排行只缓存新建 merged 候选的排序前缀（每桶最多 512 行及一个 Self 候选），不引用累计 actor。
 -- 排行和明细共用最多四个请求槽；side/行数/Self 偏好只影响读取，公开行只构造一次且完全 detached。
@@ -431,9 +433,10 @@ local function ClearApplied(row)
     row.appliedSourceSide, row.appliedTargetSide = nil, nil
 end
 
-local function AddSourceTargetContributions(row, sourceBucket, targetBucket, trackActivity, retainUndo)
+local function AddSourceTargetContributions(row, sourceBucket, targetBucket, trackActivity, retainUndo, sourceKey, targetKey)
     local out = retainUndo ~= false and {} or nil
-    local sourceKey, targetKey = ActorKey(row.sourceName), ActorKey(row.targetName)
+    -- 首次入账至少有一个角色键。直接调用和重放按当前行重新取键。
+    if sourceKey == nil and targetKey == nil then sourceKey, targetKey = ActorKey(row.sourceName), ActorKey(row.targetName) end
     local analytics = S.Services and S.Services.CombatAnalyticsV3
     if analytics and type(analytics.GetCollectionScope) == "function" and analytics:GetCollectionScope() == "self" then
         if analytics:IsSelfActor(row.sourceName) ~= true then sourceKey = nil end
@@ -457,13 +460,13 @@ local function AddSourceTargetContributions(row, sourceBucket, targetBucket, tra
     return out
 end
 
-function A:ApplyResolved(row, mode, modeReason, provisional, retainUndo)
+local function ApplyResolved(self, row, mode, modeReason, provisional, retainUndo, sourceKey, targetKey, sourceSide, targetSide)
     ClearApplied(row)
     local m = EnsureMode(mode)
-    local sourceSide, targetSide = ResolveSides(row.sourceRel, row.targetRel, row.category)
+    if sourceSide == nil then sourceSide, targetSide = ResolveSides(row.sourceRel, row.targetRel, row.category) end
     local activityCommitted = provisional ~= true and sourceSide ~= SIDES.unknown and targetSide ~= SIDES.unknown
     row.appliedSourceSide, row.appliedTargetSide = sourceSide, targetSide
-    row.appliedContributions = AddSourceTargetContributions(row, m[sourceSide], m[targetSide], activityCommitted, retainUndo)
+    row.appliedContributions = AddSourceTargetContributions(row, m[sourceSide], m[targetSide], activityCommitted, retainUndo, sourceKey, targetKey)
     row.appliedMode = mode
     row.modeReason = modeReason
     row.provisional = provisional == true
@@ -477,12 +480,12 @@ function A:ApplyResolved(row, mode, modeReason, provisional, retainUndo)
     return true
 end
 
-function A:ApplySharedHeal(row, reason, retainUndo)
+local function ApplySharedHeal(self, row, reason, retainUndo, sourceKey, targetKey, sourceSide, targetSide)
     ClearApplied(row)
-    local sourceSide, targetSide = ResolveSides(row.sourceRel, row.targetRel, "heal")
+    if sourceSide == nil then sourceSide, targetSide = ResolveSides(row.sourceRel, row.targetRel, "heal") end
     local activityCommitted = sourceSide ~= SIDES.unknown and targetSide ~= SIDES.unknown
     row.appliedSourceSide, row.appliedTargetSide = sourceSide, targetSide
-    row.appliedContributions = AddSourceTargetContributions(row, self.healing[sourceSide], self.healing[targetSide], activityCommitted, retainUndo)
+    row.appliedContributions = AddSourceTargetContributions(row, self.healing[sourceSide], self.healing[targetSide], activityCommitted, retainUndo, sourceKey, targetKey)
     row.appliedMode = "HEAL"
     row.activityCommitted = activityCommitted
     row.modeReason = tostring(reason or "HEAL_SHARED")
@@ -491,9 +494,9 @@ function A:ApplySharedHeal(row, reason, retainUndo)
     return true
 end
 
-function A:ApplyUnclassified(row, reason)
+local function ApplyUnclassified(self, row, reason, sourceKey, targetKey)
     ClearApplied(row)
-    row.appliedContributions = AddSourceTargetContributions(row, self.unclassified, self.unclassified, false)
+    row.appliedContributions = AddSourceTargetContributions(row, self.unclassified, self.unclassified, false, nil, sourceKey, targetKey)
     row.appliedMode = "UNKNOWN"
     row.activityCommitted = false
     row.modeReason = reason
@@ -501,6 +504,20 @@ function A:ApplyUnclassified(row, reason)
     self.classified.UNKNOWN = (tonumber(self.classified.UNKNOWN) or 0) + 1
     return true
 end
+
+local function ApplyResolvedDefault(self, row, mode, modeReason, provisional, retainUndo)
+    return ApplyResolved(self, row, mode, modeReason, provisional, retainUndo)
+end
+
+local function ApplySharedHealDefault(self, row, reason, retainUndo)
+    return ApplySharedHeal(self, row, reason, retainUndo)
+end
+
+local function ApplyUnclassifiedDefault(self, row, reason)
+    return ApplyUnclassified(self, row, reason)
+end
+
+A.ApplyResolved, A.ApplySharedHeal, A.ApplyUnclassified = ApplyResolvedDefault, ApplySharedHealDefault, ApplyUnclassifiedDefault
 
 local function CompactPendingOrder(force)
     if force ~= true and A.pendingHead <= 256 and A.pendingHead <= (#A.pendingOrder / 2) then return end
@@ -574,23 +591,33 @@ local function QueuePending(row)
     CompactPendingOrder(false)
 end
 
-local function RefreshRowEvidence(row)
-    local relation = Relation()
-    if relation == nil then return false end
-    local now = NowMs()
-    if row.sourceName ~= "" and type(relation.GetRelationAt) == "function" then row.sourceRel = relation:GetRelationAt(row.sourceName, now) end
-    if row.targetName ~= "" and type(relation.GetRelationAt) == "function" then row.targetRel = relation:GetRelationAt(row.targetName, now) end
-    if type(relation.GetUnit) == "function" then
-        local src = row.sourceName ~= "" and relation:GetUnit(row.sourceName) or nil
-        local tgt = row.targetName ~= "" and relation:GetUnit(row.targetName) or nil
-        row.sourceKind = (src ~= nil and src.kind ~= nil and src.kind ~= "") and src.kind or row.sourceKind
-        row.targetKind = (tgt ~= nil and tgt.kind ~= nil and tgt.kind ~= "") and tgt.kind or row.targetKind
-    end
-    return true
-end
-
 -- 安全点重放由 Feature 通过统一 Scheduler 调度，禁止在 Native COMBAT_MSG 调用栈执行。
 function A:ReplayPending(reason)
+    local pendingBefore = self.pendingCount
+    if pendingBefore <= 0 then return true, 0, 0, 0, false end
+    -- 同一批按当前帧时钟取证，保持原始全名区分跨服身份。只保留标量，下一批重新读关系与 TTL。
+    local relation, now = Relation(), NowMs()
+    local readRelation, readUnit = relation and relation.GetRelationAt, relation and relation.GetUnit
+    local hasRelation, hasUnit = type(readRelation) == "function", type(readUnit) == "function"
+    local evidenceByName = {}
+    local function ReadEndpoint(name, previousRelation, previousKind)
+        if name == "" then return previousRelation, previousKind end
+        local evidence = evidenceByName[name]
+        if evidence == nil then
+            local observedRelation, observedKind
+            if hasRelation then observedRelation = readRelation(relation, name, now) end
+            if hasUnit then
+                local unit = readUnit(relation, name)
+                if unit and unit.kind ~= "" then observedKind = unit.kind end
+            end
+            evidence = { relation = observedRelation, kind = observedKind }
+            evidenceByName[name] = evidence
+        end
+        if hasRelation then previousRelation = evidence.relation end
+        -- 共享服务缺 kind 时沿用该事件自己的 kind，不能借用同名单位的别条事件。
+        return previousRelation, evidence.kind or previousKind
+    end
+
     local replayed, upgraded, reclassified = 0, 0, 0
     local keys = {}
     for index = self.pendingHead, #self.pendingOrder do keys[#keys + 1] = self.pendingOrder[index] end
@@ -599,7 +626,8 @@ function A:ReplayPending(reason)
         if row ~= nil then
             replayed = replayed + 1
             local oldMode = row.appliedMode
-            RefreshRowEvidence(row)
+            row.sourceRel, row.sourceKind = ReadEndpoint(row.sourceName, row.sourceRel, row.sourceKind)
+            row.targetRel, row.targetKind = ReadEndpoint(row.targetName, row.targetRel, row.targetKind)
             local sourceSide, targetSide = ResolveSides(row.sourceRel, row.targetRel, row.category)
             if row.category == "heal" then
                 local changed = oldMode ~= "HEAL" or row.appliedSourceSide ~= sourceSide
@@ -615,7 +643,8 @@ function A:ReplayPending(reason)
                 if mode == "UNKNOWN" then
                     if oldMode ~= "UNKNOWN" then self:ApplyUnclassified(row, modeReason); reclassified = reclassified + 1 end
                 else
-                    local changed = oldMode ~= mode or row.modeReason ~= modeReason
+                    -- 同模式/阵营的暂定事件得到确认时，也要以原事件时间提交活动时钟。
+                    local changed = oldMode ~= mode or row.modeReason ~= modeReason or row.provisional ~= (provisional == true)
                         or row.appliedSourceSide ~= sourceSide or row.appliedTargetSide ~= targetSide
                     if changed then
                         self:ApplyResolved(row, mode, modeReason, provisional)
@@ -630,8 +659,9 @@ function A:ReplayPending(reason)
     self.replays = self.replays + replayed
     self.replayUpgrades = self.replayUpgrades + upgraded
     self.replayReclassifications = self.replayReclassifications + reclassified
-    if replayed > 0 then self.revision = self.revision + 1 end
-    return true, replayed, upgraded, reclassified
+    local changed = upgraded > 0 or reclassified > 0
+    if changed then self.revision = self.revision + 1 end
+    return true, replayed, upgraded, reclassified, changed or self.pendingCount ~= pendingBefore
 end
 
 function A:CloseSegment(at, reason)
@@ -704,7 +734,7 @@ function A:OnCombatFact(fact)
             evidenceChanged = evidenceChanged or (ok == true and changed == true)
         end
 
-        local ok, r1, r2 = pcall(function() return relation:RecordCombatFact(fact) end)
+        local ok, r1, r2 = pcall(RecordRelationFact, relation, fact)
         if ok == true and r1 == true and type(r2) == "table" then
             sourceRel = tostring(r2.sourceRelation or "UNKNOWN")
             targetRel = tostring(r2.targetRelation or "UNKNOWN")
@@ -736,8 +766,8 @@ function A:OnCombatFact(fact)
     self:TouchSegment(at, category, amount)
 
     local mode, modeReason, provisional = ResolveEventMode(fact, sourceRel, targetRel, sourceKind, targetKind)
+    local eventSequence = fact.sequence or self.events
     local row = {
-        eventKey = tostring(fact.sequence or self.events) .. ":" .. tostring(at) .. ":" .. tostring(sourceKey or targetKey or "?"),
         -- CombatFact 为借用且不可变；禁止回调结束后持有，只复制 DPS Domain 拥有的重放/详情字段。
         environmental = fact.environmental == true,
         abilityName = Trim(fact.abilityName),
@@ -757,20 +787,40 @@ function A:OnCombatFact(fact)
         modeReason = modeReason,
     }
 
+    -- 仅内置入账复用本次计算值，外部覆写仍使用原参数并可重新判定行内容。
+    local pending
     if category == "heal" then
-        local sourceSide = ResolveSides(sourceRel, targetRel, category)
-        self:ApplySharedHeal(row, modeReason, sourceSide == SIDES.unknown)
-        if sourceSide == SIDES.unknown then QueuePending(row) end
+        local sourceSide, targetSide = ResolveSides(sourceRel, targetRel, category)
+        pending = sourceSide == SIDES.unknown
+        local apply = self.ApplySharedHeal
+        if apply == ApplySharedHealDefault then
+            ApplySharedHeal(self, row, modeReason, pending, sourceKey, targetKey, sourceSide, targetSide)
+        else
+            apply(self, row, modeReason, pending)
+        end
     elseif mode == "UNKNOWN" then
-        self:ApplyUnclassified(row, modeReason)
-        QueuePending(row)
+        local apply = self.ApplyUnclassified
+        if apply == ApplyUnclassifiedDefault then
+            ApplyUnclassified(self, row, modeReason, sourceKey, targetKey)
+        else
+            apply(self, row, modeReason)
+        end
+        pending = true
     else
         local sourceSide, targetSide = ResolveSides(sourceRel, targetRel, category)
-        local sidePending = sourceSide == SIDES.unknown or targetSide == SIDES.unknown
         -- 是否保留撤销账本与原QueuePending条件完全一致；未知/临时分类继续走完整重放语义。
-        self:ApplyResolved(row, mode, modeReason, provisional, provisional == true or sidePending == true)
+        pending = provisional == true or sourceSide == SIDES.unknown or targetSide == SIDES.unknown
+        local apply = self.ApplyResolved
+        if apply == ApplyResolvedDefault then
+            ApplyResolved(self, row, mode, modeReason, provisional, pending, sourceKey, targetKey, sourceSide, targetSide)
+        else
+            apply(self, row, mode, modeReason, provisional, pending)
+        end
         if provisional == true then self.provisionalSeen = self.provisionalSeen + 1 end
-        if provisional == true or sidePending == true then QueuePending(row) end
+    end
+    if pending then
+        row.eventKey = tostring(eventSequence) .. ":" .. tostring(at) .. ":" .. tostring(sourceKey or targetKey or "?")
+        QueuePending(row)
     end
 
     self.revision = self.revision + 1
@@ -809,7 +859,7 @@ local function NormalizeMetric(value)
     return value
 end
 
-local function ProjectBucket(bucket, sharedHealBucket, metric, includeZero, summaryOnly)
+local function ProjectBucket(bucket, sharedHealBucket, metric, includeZero, summaryOnly, forOverview)
     metric = NormalizeMetric(metric)
     bucket = type(bucket) == "table" and bucket or NewBucket()
     sharedHealBucket = type(sharedHealBucket) == "table" and sharedHealBucket or nil
@@ -866,18 +916,21 @@ local function ProjectBucket(bucket, sharedHealBucket, metric, includeZero, summ
     for _, row in pairs(merged) do
         if includeZero==true or (tonumber(row[metric]) or 0) > 0 then rows[#rows + 1] = row end
     end
-    table.sort(rows, function(a, b)
-        local av, bv = tonumber(a[metric]) or 0, tonumber(b[metric]) or 0
-        if av ~= bv then return av > bv end
-        local atotal = (tonumber(a.damage) or 0) + (tonumber(a.heal) or 0) + (tonumber(a.taken) or 0)
-        local btotal = (tonumber(b.damage) or 0) + (tonumber(b.heal) or 0) + (tonumber(b.taken) or 0)
-        if atotal ~= btotal then return atotal > btotal end
-        return tostring(a.key or "") < tostring(b.key or "")
-    end)
-    for index, row in ipairs(rows) do row.rank = index end
     local totalRows = #rows
+    -- 总览页面会在合并后按当前列排序；只有候选超出上限时才需要各桶的原有次序来选取相同前缀。
+    if not forOverview or totalRows > OVERVIEW_MAX_ROWS then
+        table.sort(rows, function(a, b)
+            local av, bv = tonumber(a[metric]) or 0, tonumber(b[metric]) or 0
+            if av ~= bv then return av > bv end
+            local atotal = (tonumber(a.damage) or 0) + (tonumber(a.heal) or 0) + (tonumber(a.taken) or 0)
+            local btotal = (tonumber(b.damage) or 0) + (tonumber(b.heal) or 0) + (tonumber(b.taken) or 0)
+            if atotal ~= btotal then return atotal > btotal end
+            return tostring(a.key or "") < tostring(b.key or "")
+        end)
+    end
+    if not forOverview then for index, row in ipairs(rows) do row.rank = index end end
     -- 累计人数/总量不截断；只保留最大公开前缀，Self 在前缀外或零金额未入选时仍单独保留。
-    while #rows > 512 do table.remove(rows) end
+    while #rows > OVERVIEW_MAX_ROWS do table.remove(rows) end
 
     return {
         rows = rows,
@@ -886,6 +939,36 @@ local function ProjectBucket(bucket, sharedHealBucket, metric, includeZero, summ
         metric = metric,
         totalRows = totalRows,
     }
+end
+
+local function OverviewBucket(bucket, healing, keepSelf)
+    if bucket and bucket.actorCount==0 and (not healing or healing.actorCount==0) then return {rows={}} end
+    local projected = ProjectBucket(bucket, healing, "damage", true, false, true)
+    local rows, selfCandidate = projected.rows, projected.selfCandidate
+    if keepSelf and selfCandidate and projected.totalRows > #rows then
+        local found = false
+        for _, row in ipairs(rows) do if row == selfCandidate then found = true; break end end
+        if not found then
+            rows[#rows] = nil
+            table.insert(rows, 1, selfCandidate)
+        end
+    end
+    return { rows = rows }
+end
+
+-- 每桶返回本次新建的候选行，合并用的待确认桶只读取一次。
+function A:GetOverviewCandidates()
+    local keepSelf = F:GetSettings().alwaysShowSelf == true
+    local result = { unresolved = OverviewBucket(self.unclassified, nil, true) }
+    for _, mode in ipairs(MODES) do
+        local buckets = EnsureMode(mode)
+        result[mode] = {
+            friendly = OverviewBucket(buckets.friendly, self.healing.friendly, keepSelf),
+            enemy = OverviewBucket(buckets.enemy, self.healing.enemy),
+            unknown = OverviewBucket(buckets.unknown, self.healing.unknown),
+        }
+    end
+    return result
 end
 
 local function DetailRows(map, metric, limit)
@@ -951,7 +1034,7 @@ function A:GetProjection(request)
     request = type(request) == "table" and request or {}
     local settings = F:GetSettings()
     -- 总览读取有界候选集后统一排序，不把零伤害治疗者或仅承伤单位提前筛掉。
-    local maxRows=request.overview==true and 512 or A.Const.MAX_RANKING_ROWS
+    local maxRows=request.overview==true and OVERVIEW_MAX_ROWS or A.Const.MAX_RANKING_ROWS
     local limit = math.max(1, math.min(maxRows,
         math.floor(tonumber(request.displayRows) or tonumber(settings.displayRows) or A.Const.DEFAULT_DISPLAY_ROWS)))
     local modeName = tostring(request.mode or settings.mode or "PVE")
@@ -992,6 +1075,19 @@ function A:GetProjection(request)
     if request.summaryOnly == true then return projection end
     WriteProjectionCache(cacheKey, projection)
     return CopyRankingProjection(projection, sideName, limit, settings.alwaysShowSelf == true, request.overview == true)
+end
+
+-- 实时界面只消费这些累计标量，详细诊断继续通过 GetHealth 读取。
+function A:GetLiveHealth()
+    return {
+        classificationPVP = tonumber(self.classified.PVP) or 0,
+        classificationPVE = tonumber(self.classified.PVE) or 0,
+        classificationUnknown = tonumber(self.classified.UNKNOWN) or 0,
+        classificationHeal = tonumber(self.classified.HEAL) or 0,
+        events = self.events,
+        pendingRows = tonumber(self.pendingCount) or 0,
+        pendingEvicted = self.pendingEvicted,
+    }
 end
 
 function A:GetHealth()

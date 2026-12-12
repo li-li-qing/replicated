@@ -142,11 +142,12 @@ Test('Boss below HUD and observation version floors still blocks when disabled',
     end
 end)
 
-Test('real current Buff catalog v2 passes without rewriting its import watermark', function()
+Test('real Buff catalog v3 passes without rewriting older effect import watermarks', function()
     local S,F=BootBuff(); local catalog=S.Data.StatusTrackingCatalogV3
-    assert(catalog.version==2 and catalog.ByEffectId[853].introducedVersion==2, 'must load real v2 fixture')
+    assert(catalog.version==3 and catalog.ByEffectId[853].introducedVersion==2, 'must load real v3 catalog')
+    assert(catalog.ByEffectId[815].introducedVersion==3, 'new tracked ID needs a v3 watermark')
     Expect(S,BUFF_CASE,true)
-    assert(catalog.version==2 and catalog.ByEffectId[853].introducedVersion==2)
+    assert(catalog.version==3 and catalog.ByEffectId[853].introducedVersion==2)
 end)
 Test('compatible data revisions are not confused with schema or transfer versions', function()
     for _,version in ipairs({1,2,3})do
@@ -212,6 +213,7 @@ Test('Buff tracking schema and transfer format floors are not relaxed', function
 end)
 Test('normal skipSequences diagnostic keeps both real features registered and passes all three runtime contracts', function()
     local S=BootBuff()
+    local catalogVersion=S.Data.StatusTrackingCatalogV3.version
     dofile('core/rs_feature_health_providers.lua')
     dofile('data/rs_boss_alerts.lua')
     dofile('features/shared/rs_feature_slice_factory.lua')
@@ -224,7 +226,7 @@ Test('normal skipSequences diagnostic keeps both real features registered and pa
     assert(report.runtimeContracts.total==3 and report.runtimeContracts.passed==3
         and report.runtimeContracts.failed==0, 'real-feature runtime contracts still failed')
     assert(S.Features.combat_boss_alerts._bossDiag==nil, 'normal diagnostics created fake Boss observations')
-    assert(S.Data.StatusTrackingCatalogV3.version==2, 'normal diagnostics rewrote catalog revision')
+    assert(S.Data.StatusTrackingCatalogV3.version==catalogVersion, 'normal diagnostics rewrote catalog revision')
 end)
 print(string.format('LIVE CONTRACT STATE TESTS: %d passed, %d failed (runtime=%s)',passed,failed,_VERSION))
 if failed>0 then error('live contract state tests failed: '..failed) end

@@ -39,6 +39,7 @@ local C = {
     metadata = {},
     nativeEvidence = {},
     revision = 0,
+    snapshotRevision = 0,
     taskActive = false,
     taskGeneration = 0,
     probeOrder = {},
@@ -312,14 +313,28 @@ function C:ValidateSkillId(skillId, kind)
     }
 end
 
-function C:_PublishUpdate(key)
+function C:GetRevision()
+    return self.revision
+end
+
+-- 同一次 Native 轮询里的逐技能通知仍按原顺序发出，整表消费者只在结果齐全时刷新。
+function C:_PublishSnapshot()
+    if self.snapshotRevision == self.revision then return end
+    self.snapshotRevision = self.revision
+    if S.Events and type(S.Events.Publish) == "function" then
+        S.Events:Publish("v3.cooldown.snapshot.updated", self.revision)
+    end
+end
+
+function C:_PublishUpdate(key, deferSnapshot)
     self.revision = self.revision + 1
     if S.Events ~= nil and type(S.Events.Publish) == "function" then
         S.Events:Publish("v3.cooldown.updated", key, self.revision)
     end
+    if not deferSnapshot then self:_PublishSnapshot() end
 end
 
-function C:_SetActive(kind, skillId, remaining, total, source, mateType)
+function C:_SetActive(kind, skillId, remaining, total, source, mateType, deferSnapshot)
     local key = kind .. ":" .. tostring(skillId)
     local old = self.active[key]
     local meta = self:_ResolveMetadata(kind, skillId, nil)
@@ -333,15 +348,15 @@ function C:_SetActive(kind, skillId, remaining, total, source, mateType)
         lastNativeRemainingMs=remainingMs,lastNativeAt=now,readFailureStreak=0,
     }
     if old == nil then self.activations = self.activations + 1 end
-    self:_PublishUpdate(key)
+    self:_PublishUpdate(key, deferSnapshot)
 end
 
-function C:_RemoveActive(key, estimated)
+function C:_RemoveActive(key, estimated, deferSnapshot)
     if self.active[key] == nil then return false end
     self.active[key] = nil
     self.completions = self.completions + 1
     if estimated == true then self.estimatedExpirations = self.estimatedExpirations + 1 end
-    self:_PublishUpdate(key)
+    self:_PublishUpdate(key, deferSnapshot)
     return true
 end
 
@@ -390,7 +405,7 @@ function C:_ProbeTrackedReady(kind,id)
     local remaining,totalMs,source,mateType=self:_Query(kind,id)
     if remaining~=nil and remaining>0 then
         self.probeHits=self.probeHits+1
-        self:_SetActive(kind,id,remaining,totalMs,source,mateType)
+        self:_SetActive(kind,id,remaining,totalMs,source,mateType,true)
         self:_EnsureTask()
     end
 end
@@ -437,6 +452,7 @@ function C:ProbeReady(reason, budget)
             end
         end
     end
+    self:_PublishSnapshot()
     return true
 end
 
@@ -468,15 +484,15 @@ function C:Refresh(reason)
             local lastRemaining = math.max(0, tonumber(row.lastNativeRemainingMs) or tonumber(row.remainingMs) or 0)
             local estimated = math.max(0, lastRemaining - math.max(0, now - lastAt))
             if estimated <= 0 then
-                self:_RemoveActive(key, true)
+                self:_RemoveActive(key, true, true)
             else
                 local changedBucket = math.ceil((tonumber(row.remainingMs) or 0) / 100) ~= math.ceil(estimated / 100)
                 row.remainingMs, row.updatedAt = estimated, now
                 row.authority, row.stale = "LocalNativeSnapshot", true
-                if changedBucket then self:_PublishUpdate(key) end
+                if changedBucket then self:_PublishUpdate(key, true) end
             end
         elseif remaining <= 0 then
-            self:_RemoveActive(key, false)
+            self:_RemoveActive(key, false, true)
         else
             local changedBucket = math.ceil((tonumber(row.remainingMs) or 0) / 100) ~= math.ceil(remaining / 100)
             local authorityRecovered = row.authority ~= "LocalNative" or row.stale == true
@@ -484,10 +500,11 @@ function C:Refresh(reason)
             row.source, row.mateType, row.updatedAt = source or row.source, mateType or row.mateType, now
             row.authority, row.stale, row.readFailureStreak = "LocalNative", false, 0
             row.lastNativeRemainingMs, row.lastNativeAt = remaining, now
-            if changedBucket or authorityRecovered then self:_PublishUpdate(key) end
+            if changedBucket or authorityRecovered then self:_PublishUpdate(key, true) end
         end
     end
     if not HasRows(self.active) then self:_StopTask() end
+    self:_PublishSnapshot()
     return true
 end
 
@@ -588,6 +605,8 @@ function C:_SetAutomaticDiscovery(enabled)
         return C:_ObserveAutomaticSkill(fact)
     end,{scope="self"})
     self.autoSubscribed=ok==true
+    -- 施法成功属于不可筛除的 other；自动发现不消费伤害、治疗、光环或未命中行。
+    if ok and type(bus.SetFactInterest)=="function" then bus:SetFactInterest(self,{}) end
     self.autoError=not ok and tostring(err or "auto_discovery_subscribe_failed") or nil
     -- 发现入口不可用只使自动识别降级，不阻断已手动追踪的 Native CD 或无关 HUD。
     return true

@@ -10,7 +10,7 @@ S.Scheduler = {
     version = 3,
     -- Epoch 隔离同代重启；手动暂停与异常熔断分开，熔断恢复不能重启手动暂停的任务。
     runEpoch = 0, lifecycleContractVersion = 1,
-    driver = nil, running = false, tasks = {}, taskModules = {}, transientTaskModules = {}, dueScratch = {},
+    driver = nil, running = false, tasks = {}, faultedTasks = {}, taskModules = {}, transientTaskModules = {}, dueScratch = {},
     backlog = { health="Normal", pending=0, maxLateMs=0, maxLateRatio=0, executedLastFrame=0, deferredByBudget=0 },
 }
 local Scheduler = S.Scheduler
@@ -91,6 +91,7 @@ local function AddTaskInternal(self, name, intervalMs, callback, runImmediately,
     local interval = math.max(minimum, Finite(intervalMs,
         lane == "interactive" and INTERACTIVE_MIN_INTERVAL_MS or (lane == "highfrequency" and HIGHFREQUENCY_MIN_INTERVAL_MS or 1000)))
     local moduleId = self.taskModules[tostring(name)] or "suite"
+    self.faultedTasks[name] = nil -- 同名替换撤销旧实例的恢复资格。
     self.tasks[name] = {
         -- name 仅作索引，table 身份才是本次注册的执行凭证；Owner 的暂停不由熔断器接管。
         name = name, intervalMs = interval, callback = callback, lane = lane,
@@ -169,6 +170,7 @@ end
 function Scheduler:RemoveTask(name)
     name = tostring(name or "")
     self.tasks[name] = nil
+    self.faultedTasks[name] = nil
     -- 静态 task→module 映射跨 stop/start 保留；动态一次任务须选瞬态所有权，避免元数据泄漏。
     if self.transientTaskModules[name] == true then
         self.transientTaskModules[name] = nil
@@ -211,6 +213,7 @@ function Scheduler:SetEnabled(name, enabled)
         -- 显式恢复只清本次熔断窗口，不清累计 failureTotal/resumeCount，避免掩盖历史故障。
         task.manuallyDisabled = enabled ~= true
         task.enabled = enabled == true
+        self.faultedTasks[name] = nil
         if task.enabled ~= true then task.pending = false; task.dueSinceMs = nil; task.deferCount = 0
         elseif task.faultedAtMs ~= nil then task.faultedAtMs = nil; task.failureCount = 0 end
     end
@@ -250,6 +253,8 @@ function Scheduler:RunTask(name)
         task.dueSinceMs = nil
         task.faultedAtMs = (S.NowMs and S.NowMs() or 0)
         task.resumeCount = (tonumber(task.resumeCount) or 0) + 1
+        -- 回调可以换同名任务或停止调度器。恢复索引只收仍属于当前注册的熔断实例。
+        if self.tasks[name] == task and task.manuallyDisabled ~= true then self.faultedTasks[name] = task end
         S.WarnOnce("scheduler_fault:" .. tostring(name), "后台任务连续异常已暂停，将自动退避重启：" .. tostring(name))
     end
     return false
@@ -262,11 +267,15 @@ local function FaultResumeDelayMs(resumeCount)
 end
 
 function Scheduler:RecoverFaultedTasks(now)
+    local faulted = self.faultedTasks
+    if next(faulted) == nil then return 0 end
+    now = tonumber(now) or 0
     local recovered = 0
-    for _, task in pairs(self.tasks) do
-        -- 只有熔断器暂停的任务可自动恢复；手动暂停即使保留 fault 证据也不得重启。
-        if task.enabled ~= true and task.manuallyDisabled ~= true and task.faultedAtMs ~= nil
-            and (tonumber(now) or 0) - task.faultedAtMs >= FaultResumeDelayMs(task.resumeCount) then
+    for name, task in pairs(faulted) do
+        if self.tasks[name] ~= task then
+            faulted[name] = nil
+        elseif now - task.faultedAtMs >= FaultResumeDelayMs(task.resumeCount) then
+            faulted[name] = nil
             task.enabled = true
             task.faultedAtMs = nil
             task.failureCount = 0
@@ -471,7 +480,7 @@ function Scheduler:Stop()
     -- 先撤销旧帧/旧 Native 闭包权限；即使当前业务回调同步重启也不能续跑旧快照。
     self.runEpoch = self.runEpoch + 1
     self.running = false
-    self.tasks = {}
+    self.tasks, self.faultedTasks = {}, {}
     for name in pairs(self.transientTaskModules or {}) do self.taskModules[name] = nil end
     self.transientTaskModules = {}
     for index = #(self.dueScratch or {}), 1, -1 do self.dueScratch[index] = nil end

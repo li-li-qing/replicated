@@ -256,11 +256,32 @@ function E:UnsubscribeGlobalOwner(owner)
     return removed
 end
 
+local singleArgumentFrames, singleArgumentDepth = {}, 0
+local RETAINED_CALLBACK_DEPTH = 8
+
+local function InvokeSingleArgument(listener, argument)
+    singleArgumentDepth = singleArgumentDepth + 1
+    local frame = singleArgumentFrames[singleArgumentDepth]
+    if frame == nil then
+        frame = {}
+        frame.invoke = function() frame.callback(frame.owner, frame.argument) end
+        if singleArgumentDepth <= RETAINED_CALLBACK_DEPTH then singleArgumentFrames[singleArgumentDepth] = frame end
+    end
+    frame.callback, frame.owner, frame.argument = listener.callback, listener.owner, argument
+    local ok, err = xpcall(frame.invoke, S.SafeTraceback)
+    frame.callback, frame.owner, frame.argument = nil, nil, nil
+    singleArgumentDepth = singleArgumentDepth - 1
+    return ok, err
+end
+
 function E:Publish(topic, ...)
     topic = tostring(topic or "")
     local list = self.internalListeners[topic]
     if type(list) ~= "table" then return 0 end
-    local args, argCount = { ... }, select("#", ...)
+    -- 位置等单参数主题复用有界工作帧，Lua 5.1 的 xpcall 仍隔离失败，嵌套各占一帧。
+    local argCount = select("#", ...)
+    local argument, args
+    if argCount == 1 then argument = (...) else args = { ... } end
     -- 新增订阅延至下一次 Publish；Stop/Generation 变化中断快照，即使同代立即重启。
     local epoch, generation = self.dispatchEpoch, S.Generation
     local count = #list
@@ -269,9 +290,14 @@ function E:Publish(topic, ...)
         if self.dispatchEpoch ~= epoch or S.Generation ~= generation then break end
         local listener = list[index]
         if listener ~= nil and listener.cancelled ~= true and type(listener.callback) == "function" then
-            local ok, err = xpcall(function()
-                listener.callback(listener.owner, unpack(args, 1, argCount))
-            end, S.SafeTraceback)
+            local ok, err
+            if argCount == 1 then
+                ok, err = InvokeSingleArgument(listener, argument)
+            else
+                ok, err = xpcall(function()
+                    listener.callback(listener.owner, unpack(args, 1, argCount))
+                end, S.SafeTraceback)
+            end
             if ok then
                 delivered = delivered + 1
             else
@@ -323,11 +349,35 @@ function E:Register(eventName)
     return false
 end
 
+local nativeFrames, nativeDepth = {}, 0
+local INLINE_NATIVE_ARGUMENTS = 4
+
+local function InvokeShortNative(listener, count, first, second, third, fourth)
+    nativeDepth = nativeDepth + 1
+    local frame = nativeFrames[nativeDepth]
+    if frame == nil then
+        frame = { args = {} }
+        frame.invoke = function() frame.callback(frame.owner, unpack(frame.args, 1, frame.count)) end
+        if nativeDepth <= RETAINED_CALLBACK_DEPTH then nativeFrames[nativeDepth] = frame end
+    end
+    local args = frame.args
+    args[1], args[2], args[3], args[4] = first, second, third, fourth
+    frame.callback, frame.owner, frame.count = listener.callback, listener.owner, count
+    local ok, err = xpcall(frame.invoke, S.SafeTraceback)
+    frame.callback, frame.owner = nil, nil
+    args[1], args[2], args[3], args[4] = nil, nil, nil, nil
+    nativeDepth = nativeDepth - 1
+    return ok, err
+end
+
 function E:Dispatch(eventName, ...)
     local list = self.listeners[eventName]
     if type(list) ~= "table" then return end
-    local args = { ... }
     local argCount = select("#", ...)
+    local first, second, third, fourth = ...
+    local args
+    if argCount > INLINE_NATIVE_ARGUMENTS then args = { ... } end
+    -- 短原生事件复用工作帧，长事件保留原参数路径。显式参数数量保留中间和末尾的 nil。
     -- 只冻结本次订阅数量，不冻结生命周期权限；取消立即生效，新增下次分发。
     -- 复用原 list + 撤销标记，无每事件 listener 副本；重载/Stop/Start 均不能复活旧快照。
     local epoch, generation = self.dispatchEpoch, S.Generation
@@ -339,9 +389,16 @@ function E:Dispatch(eventName, ...)
             local moduleId = tostring(listener.moduleId or listener.label or "suite")
             local label = "event:" .. tostring(eventName) .. ":" .. moduleId
             local token = S.PerformanceMonitor and S.PerformanceMonitor:Begin(label, moduleId) or nil
-            local ok, err = xpcall(function()
-                listener.callback(listener.owner, unpack(args, 1, argCount))
-            end, S.SafeTraceback)
+            local ok, err
+            if args ~= nil then
+                ok, err = xpcall(function()
+                    listener.callback(listener.owner, unpack(args, 1, argCount))
+                end, S.SafeTraceback)
+            elseif argCount == 1 then
+                ok, err = InvokeSingleArgument(listener, first)
+            else
+                ok, err = InvokeShortNative(listener, argCount, first, second, third, fourth)
+            end
             if S.PerformanceMonitor ~= nil then S.PerformanceMonitor:End(token) end
             if not ok then S.LastEventError = { event = tostring(eventName), error = tostring(err or "unknown") } end
         end

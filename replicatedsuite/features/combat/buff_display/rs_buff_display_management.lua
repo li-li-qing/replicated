@@ -16,7 +16,8 @@ local RETAIN_MAX=1024
 local RETAIN_TOKEN="management:retained"
 local function EmptyCapture(revision,active)
     return {active=active==true,revision=revision or 0,rows={player={},target={}},
-        byId={player={},target={}},coverage={},count=0,overflow=false,rejectedObservations=0}
+        byId={player={},target={}},presentIds={player={},target={}},
+        coverage={},count=0,overflow=false,rejectedObservations=0}
 end
 F.managementFreeze=EmptyCapture(0,false)
 local function EmptyListFreeze(revision,active)
@@ -37,39 +38,112 @@ local function PublishSettings(reason)
 end
 local function Settings() return F.State.settings end
 
--- 四列是独立放置意图，颜色从同一已提交索引读取。
--- 旧 Auto 表示该范围按实测类别自动放置，表中标为“自动”；不在读取/升级时重写旧选择。
-function F:IsTrackedPlacement(id,scope,category)
-    if (scope~="player" and scope~="target") or (category~="buff" and category~="debuff") then return false end
-    local index=self:BuildTrackedIndex(Settings());local scoped=index[scope] or {}
-    id=tonumber(id)
-    return (scoped[category] or {})[id]==true or (scoped.auto or {})[id]==true
-end
-function F:IsAutomaticPlacement(id,scope)
-    local index=self:BuildTrackedIndex(Settings());return ((index[scope] or {}).auto or {})[tonumber(id)]==true
-end
-function F:SetTrackedPlacement(id,scope,category,enabled)
-    id=tonumber(id)
-    if not id or id<=0 or id~=math.floor(id) or id>2147483647 then return false,"状态 ID 无效" end
-    if (scope~="player" and scope~="target") or (category~="buff" and category~="debuff") then return false,"状态放置通道无效" end
-    local loaded,err=self:EnsureStoreLoaded();if not loaded then return false,err end
-    enabled=enabled==true
-    if self:IsTrackedPlacement(id,scope,category)==enabled then return true end
-    local ok,detail=self:MutateTrackingStore(function()
-        local scoped=Settings().tracked[scope];local sibling=category=="buff" and "debuff" or "buff"
-        local automatic=self:IsTrackedChannel(id,scope,"auto")
-        local function Set(bucket,value)
-            local list={};for _,old in ipairs(scoped[bucket]) do if old~=id then list[#list+1]=old end end
-            if value then if #list>=1024 then return false,"该追踪通道最多 1024 个状态" end;list[#list+1]=id end
-            table.sort(list);scoped[bucket]=list;return true
+local PLACEMENT_SCOPES = {"player","target"}
+local PLACEMENT_BUCKETS = {"buff","debuff","auto"}
+local placementFacts, placementFactsRevision = {}, 0
+local placementPlayerRows, placementTargetRows
+local function CollectPlacementFacts(facts, rows, retained)
+    for _, row in ipairs(rows or {}) do
+        local category = row.category
+        if (not retained or row.confidence ~= "user")
+            and (category == "buff" or category == "debuff" or row.classificationSource == "native_lane_conflict") then
+            local old = facts[row.id]
+            facts[row.id] = old and old ~= category and "unknown" or category
         end
-        -- 手动取消 Auto 中的一列时，保留同范围另一列与另一范围的原意图；同一耐久事务失败整体回滚。
-        if automatic then local changed,why=Set(sibling,true);if not changed then return false,why end end
-        Set("auto",false)
-        return Set(category,enabled)
-    end,"tracked_placement_"..scope.."_"..category)
-    if ok then PublishSettings("tracked_placement") end
-    return ok,detail
+    end
+end
+local function PlacementFacts()
+    local player, target = F.projections.player, F.projections.target
+    if placementPlayerRows == player and placementTargetRows == target then return placementFacts, placementFactsRevision end
+    placementPlayerRows, placementTargetRows = player, target
+    local facts = {}
+    CollectPlacementFacts(facts, player)
+    CollectPlacementFacts(facts, target)
+    -- 倒计时变化不使内置库和已追踪列表重建，只比较当前分类证据。
+    for id, category in pairs(facts) do
+        if placementFacts[id] ~= category then
+            placementFacts, placementFactsRevision = facts, placementFactsRevision + 1
+            return placementFacts, placementFactsRevision
+        end
+    end
+    for id in pairs(placementFacts) do
+        if facts[id] == nil then
+            placementFacts, placementFactsRevision = facts, placementFactsRevision + 1
+            break
+        end
+    end
+    return placementFacts, placementFactsRevision
+end
+
+local function KnownPlacementCategory(id, facts, retainedCategory)
+    local override = Settings().classification[id]
+    local entry = Catalog.ByEffectId[id]
+    local category = override or facts[id] or retainedCategory or (entry and entry.category)
+    if category == "buff" or category == "debuff" then return category end
+end
+
+function F:GetTrackedPlacementState(id, scope, category, retainedCategory)
+    local index = self:BuildTrackedIndex(Settings())
+    local scoped = index[scope]
+    id = tonumber(id)
+    if not id or not scoped or (category ~= "buff" and category ~= "debuff") then return "unavailable" end
+    local known = KnownPlacementCategory(id, PlacementFacts(), retainedCategory)
+    if known and known ~= category then return "unavailable" end
+    if not F.HasTrackedStatus(scoped, id) then return "untracked" end
+    local resolved = F.ResolveTrackedStatusCategory(index, id, known)
+    if resolved == "unknown" then return "pending" end
+    return resolved == category and "tracked" or "untracked"
+end
+
+function F:IsTrackedPlacement(id, scope, category, retainedCategory)
+    return self:GetTrackedPlacementState(id, scope, category, retainedCategory) == "tracked"
+end
+
+function F:SetTrackedPlacement(id, scope, category, enabled, retainedCategory)
+    id = tonumber(id)
+    if not id or id <= 0 or id ~= math.floor(id) or id > 2147483647 then return false, "状态 ID 无效" end
+    if (scope ~= "player" and scope ~= "target") or (category ~= "buff" and category ~= "debuff") then return false, "状态放置通道无效" end
+    local loaded, err = self:EnsureStoreLoaded()
+    if not loaded then return false, err end
+    enabled = enabled == true
+    local known = KnownPlacementCategory(id, PlacementFacts(), retainedCategory)
+    if known and known ~= category then
+        if enabled then return false, "该状态已确认为 "..(known == "buff" and "Buff" or "Debuff") end
+        return true
+    end
+    if self:IsTrackedPlacement(id, scope, category, retainedCategory) == enabled then return true end
+    local index = self:BuildTrackedIndex(Settings())
+    local other = scope == "player" and "target" or "player"
+    local opposite = category == "buff" and "debuff" or "buff"
+    local ok, detail = self:MutateTrackingStore(function()
+        local function ReplaceScope(scopeKey, track)
+            local scoped = Settings().tracked[scopeKey]
+            for _, bucket in ipairs(PLACEMENT_BUCKETS) do
+                local list = {}
+                for _, old in ipairs(scoped[bucket]) do if old ~= id then list[#list + 1] = old end end
+                scoped[bucket] = list
+            end
+            if track then
+                local list = scoped[category]
+                if #list >= 1024 then return false, "该追踪通道最多 1024 个状态" end
+                list[#list + 1] = id
+                table.sort(list)
+            end
+            return true
+        end
+        -- 未确认的 ID 可以切换类别，已有的另一追踪范围同时对齐，整个变更一次提交。
+        if enabled and not known and F.HasTrackedStatus(index[other], id)
+            and (index[other][opposite][id] or not index[other][category][id]) then
+            local replaced, why = ReplaceScope(other, true)
+            if not replaced then return false, why end
+        end
+        return ReplaceScope(scope, enabled)
+    end, "tracked_placement_"..scope.."_"..category)
+    if ok then
+        if S.Events and type(S.Events.Publish) == "function" then S.Events:Publish("v3.buff_display.settings", "tracked_placement") end
+        self:SyncTrackedProjectionFlags()
+    end
+    return ok, detail
 end
 function F:IsUnifiedCooldownTracked(id)
     return self:IsTrackedCooldownId(id,"skill") or self:IsTrackedCooldownId(id,"mate")
@@ -95,37 +169,26 @@ function F:SetUnifiedCooldownTracked(id,enabled)
     if ok then PublishSettings("tracked_local_cooldown") end
     return ok,detail
 end
-local TRACKING_CHANNEL_ORDER = {
-    {scope="player",category="buff",text="自身·Buff"},
-    {scope="player",category="debuff",text="自身·Debuff"},
-    {scope="target",category="buff",text="目标·Buff"},
-    {scope="target",category="debuff",text="目标·Debuff"},
-    {scope="player",category="auto",text="自身·自动"},
-    {scope="target",category="auto",text="目标·自动"},
-}
-local function ChannelsForId(id,index)
-    local channels,scopes,categories={},{},{}
-    id=math.floor(tonumber(id) or 0)
-    for _,def in ipairs(TRACKING_CHANNEL_ORDER) do
-        local scoped=type(index[def.scope])=="table" and index[def.scope] or {}
-        if type(scoped[def.category])=="table" and scoped[def.category][id]==true then
-            channels[#channels+1]={scope=def.scope,category=def.category,text=def.text}
-            scopes[def.scope],categories[def.category]=true,true
+local function Decorate(row, index, facts)
+    local known = KnownPlacementCategory(row.id, facts, row.retainedCategory)
+    local category = F.ResolveTrackedStatusCategory(index, row.id, known)
+    local bucket = category == "unknown" and "auto" or category
+    local label = category == "buff" and "Buff" or (category == "debuff" and "Debuff" or "自动")
+    local channels, scopes, categories, labels = {}, {}, {}, {}
+    for _, scope in ipairs(PLACEMENT_SCOPES) do
+        if F.HasTrackedStatus(index[scope], row.id) then
+            local text = (scope == "player" and "自身·" or "目标·")..label
+            channels[#channels + 1] = {scope=scope, category=bucket, text=text}
+            labels[#labels + 1] = text
+            scopes[scope], categories[bucket] = true, true
         end
     end
-    return channels,scopes,categories
-end
-local function Decorate(row,index)
-    local channels,scopes,categories=ChannelsForId(row.id,index)
     row.trackedChannels,row.trackedScopes,row.trackedCategories=channels,scopes,categories
     row.tracked=#channels>0
-    local labels={};for _,channel in ipairs(channels) do labels[#labels+1]=channel.text end
     row.trackedText=row.tracked and table.concat(labels," / ") or "未追踪"
-    if #channels==1 then row.trackedBucket=channels[1].category else row.trackedBucket=#channels>1 and "multi" or nil end
-    local user=Settings().classification[row.id]
-    if user=="buff" or user=="debuff" then row.category=user end
-    row.effectType=row.category
-    row.effectTypeText=row.category=="buff" and "Buff" or (row.category=="debuff" and "Debuff" or ((categories.auto==true) and "自动识别" or "待分类"))
+    if #channels==1 then row.trackedBucket=bucket else row.trackedBucket=#channels>1 and "multi" or nil end
+    row.category,row.effectType=category,category
+    row.effectTypeText=category=="unknown" and "待分类" or label
     if row.scope=="player" then row.scopeText="自己"
     elseif row.scope=="target" then row.scopeText="目标"
     elseif scopes.player and scopes.target then row.scopeText="自己+目标"
@@ -214,10 +277,10 @@ ObserveCapture=function(state,scope,rows,coverage,at)
     if not state.active or not state.rows[scope] then return false end
     local changed=false;local oldCoverage=state.coverage[scope] or {}
     state.coverage[scope]=Copy(coverage or {available=false,complete=false,reliable=false})
-    if oldCoverage.available~=state.coverage[scope].available or oldCoverage.complete~=state.coverage[scope].complete then changed=true end
     -- 读失败不等于 Buff 消失：保留原事实，报告当前源不可读，不制造“已结束”的结论。
     if type(rows)=="table" then
         local seen={};local index=state.byId[scope]
+        local presentIds=state.presentIds[scope]
         for _,raw in ipairs(rows) do
             local id=tonumber(raw.id)
             if id and id>0 then
@@ -228,12 +291,15 @@ ObserveCapture=function(state,scope,rows,coverage,at)
                         row.firstSeenAt=at;row.lastSeenAt=at;row.timeText="已留存";row.capturedAt=at
                         if state.nextOrder~=nil then state.nextOrder=state.nextOrder+1;row.listOrder=state.nextOrder end
                         index[id]=row;state.rows[scope][#state.rows[scope]+1]=row;state.count=state.count+1;changed=true
+                        presentIds[#presentIds+1]=id
                     else
                         if not state.overflow then changed=true end
                         state.overflow=true;state.rejectedObservations=math.min(2147483647,state.rejectedObservations+1)
                     end
                 else
-                    if row.present~=true then row.present=true;changed=true end
+                    if row.present~=true then
+                        row.present=true;presentIds[#presentIds+1]=id;changed=true
+                    end
                     -- 时间/层数保留初次捕获值，lastSeenAt单独更新；不因倒计时每50ms重排整份历史。
                     -- 后续再观察到新图标/正确分类时补全；同scope+ID跨目标复用，避免无限目标身份缓存。
                     for _,key in ipairs({"name","iconPath","category","detectionSource","confidence","sourceMask"}) do
@@ -246,10 +312,22 @@ ObserveCapture=function(state,scope,rows,coverage,at)
         end
         -- 扫描不完整/不可读时“未看见”不等于“已消失”，只保留观察到的证据。
         if coverage and coverage.complete==true and coverage.reliable==true then
-            for id,row in pairs(index) do if row.present==true and not seen[id] then row.present=false;changed=true end end
+            -- 只检查仍可能消失的状态。历史行留在 byId，重新出现时再加入当前名单。
+            for i=#presentIds,1,-1 do
+                local id=presentIds[i]
+                if not seen[id] then
+                    index[id].present=false
+                    presentIds[i]=presentIds[#presentIds]
+                    presentIds[#presentIds]=nil
+                    changed=true
+                end
+            end
         end
     end
     if state.overflow then state.coverage[scope].complete=false end
+    local currentCoverage=state.coverage[scope]
+    if oldCoverage.available~=currentCoverage.available or oldCoverage.complete~=currentCoverage.complete
+        or oldCoverage.reliable~=currentCoverage.reliable then changed=true end
     state.capturedAt=state.capturedAt or at
     if changed then state.revision=state.revision+1 end
     return changed
@@ -411,6 +489,22 @@ local function Matches(row,options)
     local query=tostring(options.query or ""):lower()
     return query=="" or row.name:lower():find(query,1,true)~=nil or tostring(row.id):find(query,1,true)~=nil
 end
+local function CooldownRevision(service)
+    if not service then return 0 end
+    if type(service.GetRevision)=="function" then return service:GetRevision() end
+    local health=type(service.GetHealth)=="function" and service:GetHealth()
+    return type(health)=="table" and tonumber(health.revision) or 0
+end
+
+local function IndexCooldownRows(service)
+    local byKind={skill={},mate={}}
+    for _,row in ipairs(service:GetTrackedRows() or {}) do
+        local byId=byKind[row.kind]
+        if byId and row.id and not byId[row.id] then byId[row.id]=row end
+    end
+    return byKind
+end
+
 function F:GetManagementProjection(options)
     options=type(options)=="table" and options or {}
     local view=options.view or "live"
@@ -423,10 +517,12 @@ function F:GetManagementProjection(options)
     local metaService=S.Services and S.Services.BuffMetadataV3
     local metaRevision=metaService and type(metaService.GetRevision)=="function" and metaService:GetRevision() or 0
     local cooldownService=S.Services and S.Services.CooldownObservationV3
-    local needsCooldown=view=="cooldowns" or view=="library" and options.compact~=true
-    local cooldownHealth=needsCooldown and cooldownService and type(cooldownService.GetHealth)=="function" and cooldownService:GetHealth() or nil
-    local cooldownRevision=type(cooldownHealth)=="table" and tonumber(cooldownHealth.revision) or 0
-    local key=table.concat({view,tostring(options.filter or "all"),tostring(options.sort or "tracked"),
+    local pack=view=="library" and Catalog.Packs[options.pack or "all"]
+    local needsCooldown=view=="cooldowns" or pack and pack.hasCooldowns and options.compact~=true
+    local cooldownRevision=needsCooldown and CooldownRevision(cooldownService) or 0
+    local facts, factsRevision=nil,0
+    if view~="cooldowns" then facts,factsRevision=PlacementFacts() end
+    local key=table.concat({view,tostring(options.filter or "all"),tostring(options.sort or "tracked"),tostring(factsRevision),
         tostring(options.query or ""),tostring(options.scope or "all"),tostring(options.pack or "all"),tostring(self.settingsRevision),tostring(revision),tostring(self.managementMetadata.revision),tostring(metaRevision),tostring(cooldownRevision),tostring(options.compact==true)},"|")
     -- 页面 live 与悬浮窗 tracked 是独立消费者。单槽缓存会使两者交错时每 50ms 重建 393 行。
     -- 固定八槽（含悬浮窗当前/留存/追踪）、每槽单查询，既阻止热路径整库复制，也避免任意筛选字符串形成无限缓存。
@@ -445,27 +541,27 @@ function F:GetManagementProjection(options)
                     if not seen[id] then
                         seen[id]=true;local entry=Catalog.ByEffectId[id]
                         local row=entry and CatalogRow(entry) or {id=id,key="effect:"..id,name=tostring(id),detectionSource="normal",category="unknown"}
-                        row.scope="tracked";rows[#rows+1]=Decorate(row,index)
+                        row.scope="tracked";rows[#rows+1]=Decorate(row,index,facts)
                     end
                 end
             end
         end
     elseif view=="library" then
-        local pack=Catalog.Packs[options.pack or "all"]
+        local cooldownRows
         for _,entry in ipairs(pack and pack.entries or {}) do
-            local row=CatalogRow(entry)
-            if entry.kind=="effect" then rows[#rows+1]=Decorate(row,index)
-            else
+            if entry.kind=="effect" then
+                rows[#rows+1]=Decorate(CatalogRow(entry),index,facts)
+            elseif options.compact~=true then
+                local row=CatalogRow(entry)
                 row.scopeText=entry.kind=="mate" and "坐骑/宠物 CD" or "自身 CD"
-                row.effectTypeText="技能 CD";row.tracked=false;row.timeText="未追踪"
-                for _,id in ipairs(Settings().trackedCooldowns[entry.kind] or {}) do if id==entry.id then row.tracked=true break end end
+                row.effectTypeText="技能 CD";row.tracked=self:IsTrackedCooldownId(entry.id,entry.kind);row.timeText="未追踪"
                 row.trackedText=row.tracked and "已追踪" or "未追踪"
                 if row.tracked and cooldownService and type(cooldownService.GetTrackedRows)=="function" then
-                    for _,cd in ipairs(select(1,cooldownService:GetTrackedRows()) or {}) do
-                        if cd.kind==entry.kind and cd.id==entry.id then
-                            row.timeText=cd.timeText;row.timeLeft=cd.timeLeft;row.iconPath=cd.iconPath or row.iconPath
-                            row.active=cd.active;row.mateType=cd.mateType;row.authority=cd.authority;break
-                        end
+                    cooldownRows=cooldownRows or IndexCooldownRows(cooldownService)
+                    local cd=cooldownRows[entry.kind][entry.id]
+                    if cd then
+                        row.timeText=cd.timeText;row.timeLeft=cd.timeLeft;row.iconPath=cd.iconPath or row.iconPath
+                        row.active=cd.active;row.mateType=cd.mateType;row.authority=cd.authority
                     end
                 end
                 rows[#rows+1]=row
@@ -508,9 +604,15 @@ function F:GetManagementProjection(options)
         end
     else
         local source=view=="frozen" and frozen.rows or (listFreeze.active and listFreeze.rows or self.projections)
-        for _,scope in ipairs({"player","target"}) do
+        local retainedFacts = {}
+        if source ~= self.projections then
+            CollectPlacementFacts(retainedFacts, source.player, true)
+            CollectPlacementFacts(retainedFacts, source.target, true)
+        end
+        for _,scope in ipairs(PLACEMENT_SCOPES) do
             for _,raw in ipairs(source[scope] or {}) do
-                local row=Copy(raw);row.scope=scope;rows[#rows+1]=Decorate(row,index)
+                local row=Copy(raw);row.scope=scope;row.retainedCategory=retainedFacts[row.id]
+                rows[#rows+1]=Decorate(row,index,facts)
             end
         end
     end
@@ -589,10 +691,7 @@ function F:ImportBuiltinPack(key,newOnly)
         local since=newOnly==true and (settings.library.importedPacks[key] or 0) or -1
         local function AddEffect(scope,category,id)
             local scoped=settings.tracked[scope];local list=scoped[category]
-            if category=="auto" and ((index[scope].buff and index[scope].buff[id]) or (index[scope].debuff and index[scope].debuff[id])) then
-                result.existing=result.existing+1;return true
-            end
-            if index[scope][category] and index[scope][category][id] then result.existing=result.existing+1;return true end
+            if F.HasTrackedStatus(index[scope], id) then result.existing=result.existing+1;return true end
             if #list>=1024 then result.rejected=result.rejected+1;return false,"内置包超过追踪容量，本次整体未写入" end
             list[#list+1]=id;result[category]=result[category]+1;return true
         end
@@ -680,7 +779,7 @@ F.Commands.ClearManagementFreeze=function() return F:ClearFrozenRows() end
 F.Commands.ResetManagementCapture=function() return F:ResetManagementCapture() end
 F.Commands.ImportBuiltinPack=function(_,key,newOnly) return F:ImportBuiltinPack(key,newOnly) end
 F.Commands.SetTrackedCooldownId=function(_,id,kind,enabled) return F:SetTrackedCooldownId(id,kind,enabled) end
-F.Commands.SetTrackedPlacement=function(_,id,scope,category,enabled) return F:SetTrackedPlacement(id,scope,category,enabled) end
+F.Commands.SetTrackedPlacement=function(_,id,scope,category,enabled,retainedCategory) return F:SetTrackedPlacement(id,scope,category,enabled,retainedCategory) end
 F.Commands.SetUnifiedCooldownTracked=function(_,id,enabled) return F:SetUnifiedCooldownTracked(id,enabled) end
 
 -- 只读 revision 供导入预览防陈旧提交，不暴露 Store/私有缓存。

@@ -100,10 +100,29 @@ end
 local function BuffMeta()
     return S.Services ~= nil and S.Services.BuffMetadataV3 or nil
 end
-local function PeekBuffInfo(id)
+local function HasCachedBuffInfo(id)
     local meta = BuffMeta()
-    if meta == nil or type(meta.GetCached) ~= "function" then return nil end
-    return meta:GetCached(id)
+    if meta == nil or type(meta.GetCached) ~= "function" then return false end
+    if type(meta.HasPositiveCached) == "function" then return meta:HasPositiveCached(id) end
+    return meta:GetCached(id) ~= nil
+end
+local function FillBuffInfo(id, name, iconPath, needsName)
+    local meta = BuffMeta()
+    if meta == nil then return name, iconPath end
+    local found, cachedName, cachedIcon
+    if type(meta.GetInfoValues) == "function" then found, cachedName, cachedIcon = meta:GetInfoValues(id) end
+    if found == nil then
+        -- 旧服务和替换方法仍只读取调用者缺少的字段，保持元数据回调次序。
+        local info = meta:GetInfo(id)
+        if info then
+            if needsName then name = info.name end
+            if iconPath == "" then iconPath = info.iconPath end
+        end
+    elseif found then
+        if needsName then name = cachedName end
+        if iconPath == "" then iconPath = cachedIcon end
+    end
+    return name, iconPath
 end
 
 -- 保守提取原生尾部返回中的名称（A:Call 最多额外三个值）。名称须为短非数字字符串，不含路径分隔或扩展名；ID、
@@ -161,19 +180,55 @@ function A:_CacheKey(unitId)
     return tostring(unitId or "")
 end
 
-function A:_PruneOne()
-    local oldestKey, oldestAt
-    for key, entry in pairs(self.cache) do
-        local at = tonumber(entry and entry.at) or 0
-        if oldestAt == nil or at < oldestAt then oldestKey, oldestAt = key, at end
-    end
-    if oldestKey ~= nil then self.cache[oldestKey] = nil; self.cacheCount = math.max(0, self.cacheCount - 1) end
+-- 按最后采集时间排序，缓存命中不移动。正常同帧/递增时钟从尾部插入；
+-- 时钟回退或同步重入后的旧采集按原时间插回，同时间按写入顺序淘汰。
+local cacheAge = { cache = A.cache, nodes = {} }
+local function ResetCacheAge(cache)
+    cacheAge = { cache = cache, nodes = {} }
+end
+local function UnlinkAge(node)
+    local older, newer = node.older, node.newer
+    if older ~= nil then older.newer = newer else cacheAge.oldest = newer end
+    if newer ~= nil then newer.older = older else cacheAge.newest = older end
+    node.older, node.newer = nil, nil
+end
+local function InsertAge(node, at)
+    local older = cacheAge.newest
+    while older ~= nil and older.at > at do older = older.older end
+    local newer
+    if older ~= nil then newer = older.newer else newer = cacheAge.oldest end
+    node.at, node.older, node.newer = at, older, newer
+    if older ~= nil then older.newer = node else cacheAge.oldest = node end
+    if newer ~= nil then newer.older = node else cacheAge.newest = node end
 end
 
 function A:_Store(key, entry)
-    if self.cache[key] == nil then self.cacheCount = self.cacheCount + 1 end
+    if cacheAge.cache ~= self.cache then
+        ResetCacheAge(self.cache)
+        self.cacheCount = 0
+        for cachedKey, cachedEntry in pairs(self.cache) do
+            local node = { key = cachedKey }
+            cacheAge.nodes[cachedKey] = node
+            InsertAge(node, math.max(tonumber(cachedEntry.at) or 0, cachedEntry.buffIds and cachedEntry.buffIds.at or 0))
+            self.cacheCount = self.cacheCount + 1
+        end
+    end
+    local node = cacheAge.nodes[key]
+    if node ~= nil then
+        UnlinkAge(node)
+    else
+        node = { key = key }
+        cacheAge.nodes[key] = node
+        self.cacheCount = self.cacheCount + 1
+    end
     self.cache[key] = entry
-    while self.cacheCount > self.cacheMax do self:_PruneOne() end
+    InsertAge(node, math.max(tonumber(entry.at) or 0, entry.buffIds and entry.buffIds.at or 0))
+    while self.cacheCount > self.cacheMax do
+        local oldest = cacheAge.oldest
+        UnlinkAge(oldest)
+        self.cache[oldest.key], cacheAge.nodes[oldest.key] = nil, nil
+        self.cacheCount = self.cacheCount - 1
+    end
 end
 
 function A:_LaneGate(lane)
@@ -186,7 +241,7 @@ function A:_LaneGate(lane)
     return spec, canCount, canData, canTip
 end
 
-function A:_ScanLane(unitId, lane, limit)
+function A:_ScanLane(unitId, lane, limit, wantedIds)
     local spec, canCount, canData, canTip = self:_LaneGate(lane)
     if spec == nil or canCount ~= true then return { available = false, reliable = false, count = 0, scanned = 0, limit = limit, rows = {} } end
 
@@ -199,7 +254,7 @@ function A:_ScanLane(unitId, lane, limit)
 
     local count = math.max(0, math.floor(tonumber(rawCount) or 0))
     local scanned = math.min(count, limit)
-    local rows, reliable = {}, canData == true
+    local rows, reliable, matchedId = {}, canData == true, nil
     if canData ~= true and canTip ~= true then reliable = false end
 
     local dataWorking, tipWorking = canData == true, canTip == true
@@ -212,7 +267,7 @@ function A:_ScanLane(unitId, lane, limit)
             local okData, value, _, b2, c2, d2 = S.Api:Call(X2Unit, spec.data, unitId, index)
             if okData == true then
                 data = value
-                if b2 ~= nil or c2 ~= nil or d2 ~= nil then dataExtra = { b2, c2, d2 } end
+                if not wantedIds and (b2 ~= nil or c2 ~= nil or d2 ~= nil) then dataExtra = { b2, c2, d2 } end
             else
                 dataWorking, reliable = false, false
             end
@@ -220,31 +275,40 @@ function A:_ScanLane(unitId, lane, limit)
         local effectId = ExtractEffectId(data, nil)
         -- ID 缺失，或无名称且共享 metadata 尚未解析时，才读已有 Plates 证据支持的 tooltip 行。
         -- 解析结果交回缓存，避免稳态重复查询。
-        local rowName = PickString(data, nil, STATUS_KEYS.name) or NameFromExtra(dataExtra)
-        if tipWorking and (effectId == nil or (rowName == nil and PeekBuffInfo(effectId) == nil)) then
+        local needsTooltip = effectId == nil
+        if not wantedIds and not needsTooltip then
+            local rowName = PickString(data, nil, STATUS_KEYS.name) or NameFromExtra(dataExtra)
+            needsTooltip = rowName == nil and not HasCachedBuffInfo(effectId)
+        end
+        if tipWorking and needsTooltip then
             self.nativeReads = self.nativeReads + 1
             self.tooltipFallbacks = self.tooltipFallbacks + 1
             local okTip, value, _, tb, tc, td = S.Api:Call(X2Unit, spec.tip, unitId, index)
             if okTip == true then
                 tooltip = value
-                if tb ~= nil or tc ~= nil or td ~= nil then tipExtra = { tb, tc, td } end
+                if not wantedIds and (tb ~= nil or tc ~= nil or td ~= nil) then tipExtra = { tb, tc, td } end
             else
                 tipWorking, reliable = false, false
             end
             if effectId == nil then effectId = ExtractEffectId(data, tooltip) end
         end
-        rows[#rows + 1] = {
-            index = index,
-            effectId = effectId,
-            data = CopyShallow(data),
-            tooltip = CopyShallow(tooltip),
-            extra = dataExtra,
-            tooltipExtra = tipExtra,
-        }
+        if wantedIds then
+            rows[index] = effectId
+            if effectId == nil then reliable = false end
+            if effectId and wantedIds[effectId] then
+                scanned,matchedId = index,effectId
+                break
+            end
+        else
+            rows[#rows + 1] = {
+                index = index, effectId = effectId, data = CopyShallow(data), tooltip = CopyShallow(tooltip),
+                extra = dataExtra, tooltipExtra = tipExtra,
+            }
+        end
     end
     local complete = scanned >= count
     if complete ~= true then reliable = false end
-    return { available = true, reliable = reliable, complete = complete, count = count, scanned = scanned, limit = limit, rows = rows }
+    return { available = true, reliable = reliable, complete = complete, count = count, scanned = scanned, limit = limit, rows = rows }, matchedId
 end
 
 function A:AcquireConsumer(token, options)
@@ -259,6 +323,7 @@ end
 
 function A:ClearCache()
     self.cache, self.cacheCount = {}, 0
+    ResetCacheAge(self.cache)
     return true
 end
 
@@ -291,6 +356,8 @@ local function CollectSnapshot(self, unitId, options)
                 local scanned = self:_ScanLane(unitId, lane, limit)
                 scanned.at = now
                 entry[lane] = scanned
+                if lane == "buff" then entry.buffIds=nil end
+                if lane == "buff" then entry.buffIds = nil end
                 changed = true
             end
         end
@@ -363,16 +430,13 @@ local function NormalizeStatusMap(snapshot, options, copyExtras)
                             local extraName = NameFromExtra(extra) or NameFromExtra(tooltipExtra)
                             if extraName ~= nil then name = extraName end
                         end
-                        if name == "" or name == tostring(id) or iconPath == "" then
-                            local resolved = BuffMeta() ~= nil and BuffMeta():GetInfo(id) or nil
-                            if resolved ~= nil then
-                                if name == "" or name == tostring(id) then name = resolved.name end
-                                if iconPath == "" then iconPath = resolved.iconPath end
-                            end
+                        local needsName = name == "" or name == tostring(id)
+                        if needsName or iconPath == "" then
+                            name, iconPath = FillBuffInfo(id, name, iconPath, needsName)
                         end
                         if name == "" then name = tostring(id) end
                         -- 把从单位行或 tooltip 得到的有效解析通过 Remember 交回共享元数据服务，使已知名称
-                        -- ID 的 PeekBuffInfo 门禁停止重新读取 tooltip。
+                         -- ID 的共享正缓存门禁停止重新读取 tooltip。
                         if name ~= tostring(id) then
                             local meta = BuffMeta()
                             if meta ~= nil and meta.Remember ~= nil then
@@ -420,6 +484,40 @@ local function CopyLaneHeader(row)
         limit = tonumber(row.limit) or 0,
         at = tonumber(row.at) or 0,
     }
+end
+
+-- 团队高亮只需要效果 ID。只读缓存中的 ID 前缀，绝不把提前命中或缺失详情的行交给完整 HUD。
+function A:FindUnitBuffId(unitId, wantedIds, limit, ttlMs, forceRefresh)
+    if self.Demand == nil or self.Demand.count <= 0 or type(wantedIds) ~= "table" then return nil end
+    local key = self:_CacheKey(unitId)
+    if key == "" then return nil end
+    local now = NowMs()
+    limit,ttlMs = Clamp(limit or 64,1,256),Clamp(ttlMs or self.defaultTtlMs,0,2000)
+    local entry = self.cache[key] or {unitId=key}
+    local lane, idsOnly = entry.buff, false
+    if entry.buffIds and (not lane or entry.buffIds.at >= lane.at) then lane,idsOnly=entry.buffIds,true end
+    if not forceRefresh and lane and now >= lane.at and now-lane.at <= ttlMs then
+        local unresolved=false
+        for index=1,math.min(limit,lane.scanned) do
+            local item=lane.rows[index]
+            local id
+            if idsOnly then id=item elseif item then id=item.effectId end
+            if id and wantedIds[id] then return id,CopyLaneHeader(lane) end
+            if not id then unresolved=true end
+        end
+        if lane.scanned >= math.min(limit,lane.count) then
+            local coverage=CopyLaneHeader(lane)
+            if unresolved then coverage.reliable=false end
+            return nil,coverage
+        end
+    end
+    local matchedId
+    lane,matchedId=self:_ScanLane(unitId,"buff",limit,wantedIds)
+    lane.at=now
+    entry=self.cache[key] or entry
+    entry.buffIds=lane
+    self:_Store(key,entry)
+    return matchedId,CopyLaneHeader(lane)
 end
 
 -- 直接返回完全分离的归一化map/meta和标量覆盖摘要，省去仅供中转的逐行CopyLane副本。

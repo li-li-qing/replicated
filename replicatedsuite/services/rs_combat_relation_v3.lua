@@ -16,9 +16,13 @@ local R = {
     unitHead = 1,
     unitSerial = 0,
     unitMax = 512,
+    unitCount = 0,
+    unknownCount = 0,
+    manualCount = 0,
     manual = {},
     conflicts = {},
     conflictOrder = {},
+    conflictSlotByKey = {},
     conflictHead = 1,
     conflictMax = 64,
     reads = 0,
@@ -86,33 +90,32 @@ local function Emit(level, code, message, context)
     end
 end
 
-local function CompactOrder(self, orderField, headField)
-    local order = self[orderField]
-    local head = math.max(1, tonumber(self[headField]) or 1)
-    if type(order) ~= "table" then self[orderField], self[headField] = {}, 1; return end
-    -- map 有界，但只推进 head 而不压缩底层数组仍会在长团队活动中泄漏槽位；仅在失效前缀足够大时压缩，避免热
-    -- 路径抖动。
-    if head <= 256 or head <= math.floor(#order / 2) then return end
-    local nextOrder = {}
-    for index = head, #order do
-        local key = order[index]
-        if key ~= nil then nextOrder[#nextOrder + 1] = key end
+local function QueueUnit(self, row)
+    local slot = self.unitHead
+    local oldest = self.unitOrder[slot]
+    if oldest then
+        oldest.inUnitOrder = false
+        if not oldest.manual then
+            self.units[oldest.key] = nil
+            self.unitCount = self.unitCount - 1
+            if oldest.relation == R.Relation.UNKNOWN then self.unknownCount = self.unknownCount - 1 end
+        end
     end
-    self[orderField], self[headField] = nextOrder, 1
+    row.inUnitOrder = true
+    self.unitOrder[slot] = row
+    self.unitHead = slot == self.unitMax and 1 or slot + 1
+end
+
+local function SetRelation(self, row, relation)
+    if row.relation == relation then return end
+    if row.relation == R.Relation.UNKNOWN then self.unknownCount = self.unknownCount - 1 end
+    if relation == R.Relation.UNKNOWN then self.unknownCount = self.unknownCount + 1 end
+    row.relation = relation
 end
 
 local function TouchUnit(self, key, now)
     local row = self.units[key]
     if row ~= nil then return row end
-    while #self.unitOrder - self.unitHead + 1 >= self.unitMax do
-        local oldest = self.unitOrder[self.unitHead]
-        self.unitHead = self.unitHead + 1
-        if oldest ~= nil then
-            local victim = self.units[oldest]
-            -- 手动覆盖是用户长期意图，绝不驱逐。
-            if victim == nil or victim.manual ~= true then self.units[oldest] = nil end
-        end
-    end
     self.unitSerial = self.unitSerial + 1
     row = {
         key = key,
@@ -129,8 +132,9 @@ local function TouchUnit(self, key, now)
         lastSeenAt = now,
     }
     self.units[key] = row
-    self.unitOrder[#self.unitOrder + 1] = key
-    CompactOrder(self, "unitOrder", "unitHead")
+    self.unitCount = self.unitCount + 1
+    self.unknownCount = self.unknownCount + 1
+    QueueUnit(self, row)
     return row
 end
 
@@ -198,13 +202,13 @@ local function ApplyEvidence(self, key, relation, source, at, hard, counterpart)
         return true, row.relation
     end
 
-    row.relation = relation
+    SetRelation(self, row, relation)
     row.evidence = tostring(source)
     row.evidenceAt = now
     if hard == true then row.hardAt = now else row.softAt = now end
     if counterpart ~= nil then row.counterpart = tostring(counterpart) end
     self.evidenceApplied = self.evidenceApplied + 1
-    return true, relation
+    return true, relation, true
 end
 
 function R:ApplyManual(key, relation)
@@ -213,8 +217,9 @@ function R:ApplyManual(key, relation)
     if key == nil then return false, "name required" end
     local row = TouchUnit(self, key, NowMs())
     local changed = row.manual ~= true or row.relation ~= relation
+    if not row.manual then self.manualCount = self.manualCount + 1 end
     row.manual = true
-    row.relation = relation
+    SetRelation(self, row, relation)
     row.evidence = "MANUAL"
     row.evidenceAt = NowMs()
     row.hardAt = row.evidenceAt
@@ -232,11 +237,14 @@ function R:ClearManual(key)
     local row = self.units[key]
     local changed = row ~= nil and row.manual == true
     if row ~= nil then
+        if changed then self.manualCount = self.manualCount - 1 end
         row.manual = false
-        row.relation = R.Relation.UNKNOWN
+        SetRelation(self, row, R.Relation.UNKNOWN)
         row.evidence = nil
         row.evidenceAt = 0
         row.hardAt, row.softAt = 0, 0
+        -- 手动标记可能已经转出环；取消后重新按普通单位淘汰，保留已有 kind/guild。
+        if not row.inUnitOrder then QueueUnit(self, row) end
     end
     self.manual[key] = nil
     if changed and S.Events ~= nil and type(S.Events.Publish) == "function" then
@@ -272,12 +280,23 @@ function R:ApplyChineseNameHint(name, at)
     if key:find("[\228-\233][\128-\191][\128-\191]") == nil then return false, "not a CJK name" end
     local row = self.units[key]
     if row ~= nil and row.manual == true then return false, "manual override" end
-    return ApplyEvidence(self, key, R.Relation.OPPONENT, "NAME_HINT", at, false)
+    local ok, result = ApplyEvidence(self, key, R.Relation.OPPONENT, "NAME_HINT", at, false)
+    return ok, result
 end
 
 -- 与 SELF 互相伤害产生 OPPONENT 硬证据，互相治疗仅为 FRIENDLY 软证据（宠物/NPC 也可能治疗）。
 -- 友方互伤保留冲突，不静默改关系。
 local MIN_EFFECTIVE_AMOUNT = 1
+
+local function ReadCombatRelation(self, name, at)
+    if name == "" then return R.Relation.UNKNOWN, R.Relation.UNKNOWN end
+    local relation, evidence = self:GetRelationAt(name, at)
+    -- 手动标记优先返回；推断对端关系时，仍需识别真实 SELF。普通读取已经检查过身份。
+    if evidence == "MANUAL" and relation ~= R.Relation.SELF and IsSelfName(name) then
+        return relation, R.Relation.SELF
+    end
+    return relation, relation or R.Relation.UNKNOWN
+end
 
 function R:RecordCombatFact(fact)
     if type(fact) ~= "table" then return false, "fact required" end
@@ -292,32 +311,38 @@ function R:RecordCombatFact(fact)
     local sourceName = Trim(fact.sourceName)
     local targetName = Trim(fact.targetName)
 
-    local sourceRel = sourceName ~= "" and self:GetRelationAt(sourceName, at) or R.Relation.UNKNOWN
-    if sourceName ~= "" and IsSelfName(sourceName) then sourceRel = R.Relation.SELF end
-    local targetRel = targetName ~= "" and self:GetRelationAt(targetName, at) or R.Relation.UNKNOWN
-    if targetName ~= "" and IsSelfName(targetName) then targetRel = R.Relation.SELF end
-    local beforeSourceRel, beforeTargetRel = sourceRel, targetRel
+    local sourceRel, beforeSourceRel = ReadCombatRelation(self, sourceName, at)
+    local targetRel, beforeTargetRel = sourceRel, beforeSourceRel
+    if targetName ~= sourceName then targetRel, beforeTargetRel = ReadCombatRelation(self, targetName, at) end
 
-    if category == "damage" and amount >= MIN_EFFECTIVE_AMOUNT then
-        if sourceName ~= "" and targetRel == R.Relation.SELF then
-            ApplyEvidence(self, sourceName, R.Relation.OPPONENT, "STRONG_ATTACK", at, true, targetName)
-        elseif targetName ~= "" and sourceRel == R.Relation.SELF then
-            ApplyEvidence(self, targetName, R.Relation.OPPONENT, "STRONG_ATTACKED", at, true, sourceName)
-        elseif sourceRel == R.Relation.FRIENDLY and targetRel == R.Relation.FRIENDLY
+    local damage = category == "damage"
+    if amount >= MIN_EFFECTIVE_AMOUNT and (damage or category == "heal") then
+        local affected, counterpart, evidence
+        if sourceName ~= "" and beforeTargetRel == R.Relation.SELF then
+            affected, counterpart = sourceName, targetName
+            evidence = damage and "STRONG_ATTACK" or "HEAL_RELATION"
+        elseif targetName ~= "" and beforeSourceRel == R.Relation.SELF then
+            affected, counterpart = targetName, sourceName
+            evidence = damage and "STRONG_ATTACKED" or "HEAL_RELATION"
+        elseif damage and beforeSourceRel == R.Relation.FRIENDLY and beforeTargetRel == R.Relation.FRIENDLY
             and sourceName ~= targetName then
             self:RecordConflict("FRIENDLY_FIRE", sourceName, targetName, at,
                 "friendly attacked friendly; duel/force attack/faction change requires review")
+            -- 日志回调可以同步改变任一端点，保留两个读回。
+            sourceRel = self:GetRelationAt(sourceName, at)
+            targetRel = self:GetRelationAt(targetName, at)
         end
-    elseif category == "heal" and amount >= MIN_EFFECTIVE_AMOUNT then
-        if sourceName ~= "" and targetRel == R.Relation.SELF then
-            ApplyEvidence(self, sourceName, R.Relation.FRIENDLY, "HEAL_RELATION", at, false, targetName)
-        elseif targetName ~= "" and sourceRel == R.Relation.SELF then
-            ApplyEvidence(self, targetName, R.Relation.FRIENDLY, "HEAL_RELATION", at, false, sourceName)
+        if affected then
+            local inferred = damage and R.Relation.OPPONENT or R.Relation.FRIENDLY
+            local _, _, applied = ApplyEvidence(self, affected, inferred, evidence, at, damage, counterpart)
+            if applied then
+                -- 本次命中立即采用新证据，阵营仍由完整优先级判定。同名端点共享本次读回。
+                local relation = self:GetRelationAt(affected, at)
+                if sourceName == affected then sourceRel = relation end
+                if targetName == affected then targetRel = relation end
+            end
         end
     end
-    -- 应用证据后重新读取；不能返回命中前快照，否则首次确立敌人的该次伤害仍按旧 UNKNOWN 分类并从 DPS 消失。
-    if sourceName ~= "" then sourceRel = self:GetRelationAt(sourceName, at) end
-    if targetName ~= "" then targetRel = self:GetRelationAt(targetName, at) end
     self.binds = self.binds + 1
     return true, {
         sourceRelation = sourceRel,
@@ -334,15 +359,16 @@ function R:RecordConflict(code, sourceName, targetName, at, reason)
         at = tonumber(at) or NowMs(),
         reason = tostring(reason or ""),
     }
-    while #self.conflictOrder - self.conflictHead + 1 >= self.conflictMax do
-        local oldest = self.conflictOrder[self.conflictHead]
-        self.conflictHead = self.conflictHead + 1
-        if oldest ~= nil then self.conflicts[oldest] = nil end
+    local slot = self.conflictHead
+    local oldest = self.conflictOrder[slot]
+    -- 同毫秒相同双方可有多次合法命中；旧槽不能删除后一次写入的证据。
+    if oldest and self.conflictSlotByKey[oldest] == slot then
+        self.conflicts[oldest], self.conflictSlotByKey[oldest] = nil, nil
     end
     local key = row.code .. "|" .. row.source .. "|" .. row.target .. "|" .. tostring(row.at)
     self.conflicts[key] = row
-    self.conflictOrder[#self.conflictOrder + 1] = key
-    CompactOrder(self, "conflictOrder", "conflictHead")
+    self.conflictSlotByKey[key], self.conflictOrder[slot] = slot, key
+    self.conflictHead = slot == self.conflictMax and 1 or slot + 1
     self.conflictsRecorded = self.conflictsRecorded + 1
     Emit("warning", "RELATION_CONFLICT", "战斗关系出现需要人工复核的冲突", row)
     return true
@@ -350,25 +376,22 @@ end
 
 function R:ResetTransient(reason)
     local kept = {}
-    for key, row in pairs(self.units) do
-        -- 手动标记为用户耐久意图，会话重置后仍保留。
-        if row ~= nil and row.manual == true then kept[key] = row end
+    local unknown = 0
+    for key in pairs(self.manual) do
+        local row = self.units[key]
+        kept[key] = row
+        row.inUnitOrder = false
+        if row.relation == R.Relation.UNKNOWN then unknown = unknown + 1 end
     end
     self.units = kept
+    self.unitCount, self.unknownCount = self.manualCount, unknown
     self.unitOrder, self.unitHead = {}, 1
-    for key in pairs(self.units) do self.unitOrder[#self.unitOrder + 1] = key end
-    self.conflicts, self.conflictOrder, self.conflictHead = {}, {}, 1
+    self.conflicts, self.conflictOrder, self.conflictSlotByKey, self.conflictHead = {}, {}, {}, 1
     self.provisionalDowngrades = 0
     return true
 end
 
 function R:GetHealth()
-    local count, manual, unknown = 0, 0, 0
-    for _, row in pairs(self.units) do
-        count = count + 1
-        if row.manual == true then manual = manual + 1 end
-        if row.relation == R.Relation.UNKNOWN then unknown = unknown + 1 end
-    end
     -- DPS 每次刷新也读取此诊断，只为人数不得深拷贝全部成员。
     -- 复用名单服务的实时轻量计数；旧宿主未提供计数时仍兼容完整快照，不跨调用缓存事实。
     local roster, rosterMembers = TeamRoster(), nil
@@ -383,9 +406,9 @@ function R:GetHealth()
     return {
         version = self.version,
         consumers = tonumber(self.consumerCount) or 0,
-        units = count,
-        manual = manual,
-        unknown = unknown,
+        units = self.unitCount,
+        manual = self.manualCount,
+        unknown = self.unknownCount,
         conflicts = self.conflictsRecorded,
         reads = self.reads,
         binds = self.binds,
@@ -448,17 +471,21 @@ if S.Demand ~= nil and type(S.Demand.Create) == "function" then
         owner = R,
         normalize = function(options)
             options = type(options) == "table" and options or {}
-            return { purpose = tostring(options.purpose or "general") }
+            return { purpose = tostring(options.purpose or "general"), kindOnly = options.kindOnly == true }
         end,
         reconcile = function(_, before, after)
             local beforeCount = tonumber(before and before.count) or 0
             local afterCount = tonumber(after and after.count) or 0
-            if beforeCount <= 0 and afterCount > 0 then return StartRosterDependency() end
+            -- 击杀归属可读取已知玩家/NPC 类型；只有需要阵营归属的消费者才观察全团名单。
+            for _,options in pairs(after.consumers or {}) do
+                if not options.kindOnly then return StartRosterDependency() end
+            end
             if beforeCount > 0 and afterCount <= 0 then
                 local ok = StopRosterDependency()
-                R:ResetTransient("demand_zero")
+                if ok then R:ResetTransient("demand_zero") end
                 return ok
             end
+            if R.rosterHeld or R.rosterSubscribed then return StopRosterDependency() end
             return true
         end,
         quiesce = function()

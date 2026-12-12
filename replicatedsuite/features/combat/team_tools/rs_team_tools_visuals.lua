@@ -28,7 +28,6 @@ local AURA_TASK = "v3_team_tools_sac_aura"
 local AURA_EDGE_TASK = "v3_team_tools_sac_aura_edge"
 local MARK_RESTORE_TASK = "v3_team_tools_marker_restore"
 local SPELLEDANCE_ABILITY_INDEX = 14
-local MAX_CANDIDATES = 16
 local MAX_ROSTER = 100
 local MAX_AURAS = 96
 local MAX_SAVED_MARKS = 16
@@ -178,11 +177,11 @@ local function Mutate(reason, fn, options)
     })
 end
 
-local function Publish(reason)
+local function Publish(reason, activeChanges)
     V.visualRevision = (tonumber(V.visualRevision) or 0) + 1
     if S.Events ~= nil and type(S.Events.Publish) == "function" then
         S.Events:Publish(Feature.UpdateTopic, tonumber(Feature.Authority and Feature.Authority.revision) or 0,
-            "team_visuals:" .. tostring(reason or "updated"))
+            "team_visuals:" .. tostring(reason or "updated"), activeChanges)
     end
 end
 
@@ -237,109 +236,233 @@ local function EnsureAuraTask()
     return ok == true, ok == true and nil or "Sac Aura safety task failed"
 end
 
-function Feature:ScanSacCandidates(reason)
-    if V.running ~= true then return true end
-    local roster = TeamRoster()
-    if type(roster) ~= "table" or type(roster.GetSnapshot) ~= "function" then return false, "TeamRosterV3 unavailable" end
-    local snapshot = roster:GetSnapshot()
-    local members = type(snapshot) == "table" and type(snapshot.members) == "table" and snapshot.members or {}
-    local nextCandidates, failures, count = {}, 0, 0
-    local evidence = {at=NowMs(),reason=reason,rosterCount=#members,rosterRevision=snapshot and snapshot.revision,members={},truncated=#members>MAX_ROSTER}
-    for index = 1, math.min(MAX_ROSTER, #members) do
-        if count >= MAX_CANDIDATES then evidence.truncated=true; evidence.stopReason="candidate_limit"; break end
-        local member = members[index]
-        local token = Trim(type(member) == "table" and member.unitToken or nil)
-        local name = Trim(type(member) == "table" and member.name or nil)
-        if token ~= "" then
-            local matched, err, templates = HasSpelldance(token)
-            evidence.members[#evidence.members+1] = {unitToken=token,name=name,matched=matched,error=err,templates=DeepCopy(templates)} -- 最多100人，每次替换快照；保留原始三天赋便于区分读不到和确实不匹配。
-            if matched == true then
-                count = count + 1
-                nextCandidates[token] = { unitToken = token, name = name ~= "" and name or token }
-            elseif err ~= nil then failures = failures + 1 end
-        end
-    end
-    local changed = not SameIdentitySet(V.candidates, nextCandidates)
-    local previousError = V.lastError
-    for token, row in pairs(V.lastMatched or {}) do
-        if nextCandidates[token] == nil or nextCandidates[token].name ~= row.name then V.lastMatched[token]=nil end -- 候选离团/换人即去掉旧命中，历史表不随队伍更换无限增长。
-    end
-    V.candidates, V.candidateCount = nextCandidates, count
-    V.rosterRevision = tonumber(type(snapshot) == "table" and snapshot.revision) or 0
-    V.scanFailures = failures
-    V.candidateScan = evidence -- 只在既有扫描写入，不为生成报告再请求职业/团队 Native。
-    V.lastError = failures > 0 and ("职业读取失败 " .. tostring(failures) .. " 人；其余成员继续使用") or nil
+local CLASS_SLICE_TASK="v3_team_tools_sac_candidate_slice"
+local BUFF_SLICE_TASK="v3_team_tools_sac_buff_slice"
+local TARGET_TASK="v3_team_tools_sac_target"
+local CLASS_SLICE,BUFF_SLICE=4,2
 
-    -- 不再是有效候选的活动行立即移除。
-    local activeChanged = false
-    for token in pairs(V.active) do
-        if nextCandidates[token] == nil then V.active[token] = nil; activeChanged = true end
-    end
-    local activeCount = 0
-    for _ in pairs(V.active) do activeCount = activeCount + 1 end
-    V.activeCount = activeCount
-    local taskOk, taskErr = EnsureAuraTask()
-    if taskOk ~= true then V.lastError = taskErr end
-    if changed or activeChanged or previousError ~= V.lastError then Publish(reason or "candidate_scan") end -- 候选仍为0时也必须把“职业读取失败”推送页面，不能让错误停留在后台。
-    if count > 0 then self:ScanSacAuras("candidate_scan") end
+local function NextSlice(task,callback)
+    local scheduler=S.Scheduler
+    local add=scheduler and (scheduler.AddHighFrequencyOneShot or scheduler.AddOneShot)
+    if not add or not add(scheduler,task,1,callback,Feature,"P2",1) then return false end
+    if scheduler.SetTaskModule then scheduler:SetTaskModule(task,Feature.Id,true) end
     return true
 end
 
-local function StatusMapHasSac(map)
-    for id in pairs(type(map) == "table" and map or {}) do
-        if SAC_BUFF_IDS[tonumber(id)] == true then return true end
+local function CandidateSlice(job)
+    if V.classJob~=job or not V.running then return true end
+    local roster=TeamRoster()
+    local revision=roster:GetRosterBounds()
+    if revision~=job.revision then return Feature:ScanSacCandidates("roster_updated") end
+    local last=math.min(job.limit,job.index+CLASS_SLICE-1)
+    for index=job.index,last do
+        local token,name=roster:GetMemberAt(index)
+        if token and token~="" then
+            local matched,err,templates=HasSpelldance(token)
+            if V.classJob~=job then return true end
+            job.evidence.members[index]={unitToken=token,name=name,matched=matched,error=err,templates=DeepCopy(templates)}
+            if matched then
+                local old=V.candidates[token]
+                local row=old and old.name==name and old or {unitToken=token,name=name,refreshBuffs=true}
+                job.candidates[token]=row
+                job.order[#job.order+1]=row
+                job.byName[name]=row
+            elseif err then job.failures=job.failures+1 end
+        end
     end
-    return false
+    job.index=last+1
+    if last<job.limit then
+        if NextSlice(CLASS_SLICE_TASK,function() return CandidateSlice(job) end) then return true end
+        V.classJob=nil
+        return false,"Sac candidate slice unavailable"
+    end
+    V.classJob=nil
+    local changed=not SameIdentitySet(V.candidates,job.candidates)
+    local previousError=V.lastError
+    local removed = {}
+    for token,row in pairs(V.lastMatched or {}) do
+        local current=job.candidates[token]
+        if not current or current.name~=row.name then V.lastMatched[token]=nil end
+    end
+    for token,row in pairs(V.active) do
+        local current=job.candidates[token]
+        if not current or current.name~=row.name then
+            V.active[token]=nil
+            V.activeCount=V.activeCount-1
+            removed[token]=false
+            changed=true
+        end
+    end
+    V.candidates,V.candidateOrder,V.candidateByName=job.candidates,job.order,job.byName
+    V.candidateCount,V.rosterRevision=#job.order,job.revision
+    V.scanFailures,V.candidateScan=job.failures,job.evidence
+    V.lastError=job.failures>0 and ("职业读取失败 "..job.failures.." 人；其余成员继续使用") or nil
+    local ok,err=EnsureAuraTask()
+    if not ok then V.lastError=err end
+    if changed or previousError~=V.lastError then Publish(job.reason,removed) end
+    if V.candidateCount>0 then return Feature:ScanSacAuras("candidate_scan") end
+    return true
+end
+
+function Feature:ScanSacCandidates(reason)
+    if not V.running then return true end
+    local roster=TeamRoster()
+    if not roster or not roster.GetRosterBounds then return false,"TeamRosterV3 unavailable" end
+    local revision,count=roster:GetRosterBounds()
+    if V.classJob and V.classJob.revision==revision then return true end
+    if revision~=V.rosterRevision then
+        local removed={}
+        for token,row in pairs(V.active) do
+            if not roster:MatchesMember(token,row.name) then
+                V.active[token]=nil;V.activeCount=V.activeCount-1;removed[token]=false
+            end
+        end
+        if next(removed) then Publish("roster_changed",removed) end
+        if not V.running or (V.classJob and V.classJob.revision==revision) then return true end
+    end
+    local job={revision=revision,limit=math.min(count,MAX_ROSTER),index=1,candidates={},order={},byName={},failures=0,
+        reason=reason or "candidate_scan",evidence={at=NowMs(),reason=reason,rosterCount=count,rosterRevision=revision,
+            members={},truncated=count>MAX_ROSTER}}
+    V.classJob=job
+    return CandidateSlice(job)
+end
+
+local ScheduleAuraEdge
+function Feature:GetSacPriorityTarget()
+    if not V.running or V.candidateCount == 0 then return nil end
+    if V.candidateCount == 1 and V.candidates.player then return nil end
+    if V.targetDirty then
+        local ok, name = S.Api:CallCapability("X2Unit:UnitName", X2Unit, "UnitName", "target")
+        V.targetName = ok and name or nil
+        V.targetDirty = false
+    end
+    local row = V.candidateByName and V.candidateByName[V.targetName]
+    return row and row.unitToken
+end
+
+local function PriorityRows()
+    local rows = {}
+    local player = V.candidates.player
+    if player then rows[1] = player end
+    local target = V.candidates[Feature:GetSacPriorityTarget()]
+    if target and target ~= player then rows[#rows + 1] = target end
+    return rows
+end
+
+local function IsCurrentCandidate(row)
+    if V.candidates[row.unitToken] ~= row then return false end
+    local roster = TeamRoster()
+    if V.rosterRevision == roster:GetRosterBounds() then return true end
+    return roster:MatchesMember(row.unitToken, row.name)
+end
+
+local function BuffSlice(job)
+    if V.buffJob~=job or not V.running then return true end
+    local aura=Aura()
+    local now=NowMs()
+    local reads,visits=0,0
+    local changes
+    -- 连续切目标可插队，但两个优先批次之间至少给名单游标一个批次。
+    if job.priorityPending and not job.lastWasPriority then
+        job.lead,job.leadIndex=PriorityRows(),1
+        job.priorityPending=nil
+    end
+    job.lastWasPriority=job.leadIndex<=#job.lead
+    while reads<BUFF_SLICE and visits<BUFF_SLICE+2 do
+        visits=visits+1
+        local row
+        local priority=job.leadIndex<=#job.lead
+        if priority then
+            row=job.lead[job.leadIndex];job.leadIndex=job.leadIndex+1
+        else
+            row=job.order[job.index];job.index=job.index+1
+        end
+        if not row then break end
+        local token=row.unitToken
+        if (priority or not job.seen[token]) and IsCurrentCandidate(row) then
+            job.seen[token]=true
+            reads=reads+1
+            local id,coverage=aura:FindUnitBuffId(token,SAC_BUFF_IDS,MAX_AURAS,100,row.refreshBuffs)
+            if V.buffJob~=job or not V.running then return true end
+            if IsCurrentCandidate(row) then
+                row.refreshBuffs=false
+                job.evidence.members[token]={matched=id~=nil,effectId=id,coverage=coverage}
+                local previous=V.active[token]
+                if id then
+                    if previous then previous.verifiedAt=now
+                    else V.active[token]={unitToken=token,name=row.name,verifiedAt=now} end
+                    V.lastMatched=V.lastMatched or {}
+                    local matched=V.lastMatched[token]
+                    if matched and matched.name==row.name then matched.at=now
+                    else V.lastMatched[token]={name=row.name,at=now} end
+                    if not previous then
+                        V.activeCount=V.activeCount+1
+                        changes=changes or {}
+                        changes[token]=row.name
+                    end
+                else
+                    local uncertain=not coverage or not coverage.available or not coverage.reliable
+                    if uncertain then job.failures=job.failures+1 end
+                    if previous and (not uncertain or now-previous.verifiedAt>ACTIVE_STALE_MS) then
+                        V.active[token]=nil;V.activeCount=V.activeCount-1
+                        changes=changes or {}
+                        changes[token]=false
+                    end
+                end
+            end
+        end
+    end
+    if changes then Publish(job.reason,changes) end
+    if V.buffJob~=job then return true end
+    if job.index<=#job.order or job.leadIndex<=#job.lead then
+        if NextSlice(BUFF_SLICE_TASK,function() return BuffSlice(job) end) then return true end
+        V.buffJob=nil
+        return false,"Sac Buff slice unavailable"
+    end
+    V.buffJob=nil
+    if job.targetOnly then
+        V.targetScan=job.evidence
+    else
+        V.auraScan=job.evidence
+        if job.failures>0 then V.lastError="Sac Aura 读取失败 "..job.failures.." 个候选；短暂保留最近已验证状态"
+        elseif V.scanFailures<=0 then V.lastError=nil end
+    end
+    if job.again then return ScheduleAuraEdge() end
+    return true
 end
 
 function Feature:ScanSacAuras(reason)
-    if V.running ~= true or V.candidateCount <= 0 then return true end
-    local aura = Aura()
-    if type(aura) ~= "table" or type(aura.GetSnapshot) ~= "function" or type(aura.GetStatusMap) ~= "function" then
-        V.lastError = "AuraObservationV3 unavailable"
-        return false, V.lastError
+    if not V.running or V.candidateCount<=0 then return true end
+    if V.buffJob then
+        if reason~="safety" then V.buffJob.again=true end
+        if reason=="buff_update" then V.buffJob.priorityPending=true end
+        return true
     end
-    local now = NowMs()
-    local nextActive = {}
-    local failures = 0
-    local evidence = {at=now,reason=reason,members={}}
-    for token, candidate in pairs(V.candidates) do
-        local snapshot = aura:GetSnapshot(token, { buff = true, debuff = false, hidden = false, buffLimit = MAX_AURAS, ttlMs = 100 })
-        if type(snapshot) == "table" then
-            local map, meta = aura:GetStatusMap(snapshot, { buff = true, debuff = false, hidden = false })
-            evidence.members[token] = {snapshot=snapshot,statusMap=map,meta=meta,matched=StatusMapHasSac(map)} -- 共享服务已返回 detached 快照，每次替换最多16候选×96 Buff；不在扫描热路径再深拷贝同一批事实。
-            if type(meta) == "table" and meta.available == true then
-                if StatusMapHasSac(map) then
-                    nextActive[token] = { unitToken = token, name = candidate.name, verifiedAt = now }
-                    V.lastMatched = V.lastMatched or {}
-                    V.lastMatched[token] = {name=candidate.name,at=now} -- 技能结束后保留最近命中事实；候选变动时移除旧身份，最大16条，不是第二份活跃 Authority。
-                end
-            else
-                failures = failures + 1
-                local previous = V.active[token]
-                if type(previous) == "table" and now - (tonumber(previous.verifiedAt) or 0) <= ACTIVE_STALE_MS then
-                    nextActive[token] = previous
-                end
-            end
-        else
-            evidence.members[token] = {available=false,error="aura_snapshot_unavailable"}
-            failures = failures + 1
-            local previous = V.active[token]
-            if type(previous) == "table" and now - (tonumber(previous.verifiedAt) or 0) <= ACTIVE_STALE_MS then
-                nextActive[token] = previous
-            end
-        end
-    end
-    local changed = not SameIdentitySet(V.active, nextActive)
-    V.active = nextActive
-    local activeCount = 0
-    for _ in pairs(nextActive) do activeCount = activeCount + 1 end
-    V.activeCount = activeCount
-    V.auraScan = evidence
-    if failures > 0 then V.lastError = "Sac Aura 读取失败 " .. tostring(failures) .. " 个候选；短暂保留最近已验证状态"
-    elseif V.scanFailures <= 0 then V.lastError = nil end
-    if changed then Publish(reason or "aura_scan") end
-    return true
+    local aura=Aura()
+    if not aura or type(aura.FindUnitBuffId)~="function" then return false,"AuraObservationV3 unavailable" end
+    if not V.targetEvents then V.targetDirty=true end
+    local lead=PriorityRows()
+    local job={order=V.candidateOrder,index=1,seen={},lead=lead,leadIndex=1,reason=reason or "aura_scan",
+        failures=0,evidence={at=NowMs(),reason=reason,members={}}}
+    V.buffJob=job
+    return BuffSlice(job)
+end
+
+local function TargetChanged()
+    V.targetDirty = true
+    if V.buffJob then V.buffJob.priorityPending = true; return end
+    if V.candidateCount == 0 or (V.candidateCount == 1 and V.candidates.player) then return end
+    if S.Scheduler.tasks[TARGET_TASK] then return end
+    NextSlice(TARGET_TASK, function()
+        if not V.running then return end
+        if V.buffJob then V.buffJob.priorityPending = true; return end
+        local row = V.candidates[Feature:GetSacPriorityTarget()]
+        if not row then return end
+        local job = { order={}, index=1, seen={}, lead={row}, leadIndex=1, reason="target_changed", targetOnly=true,
+            failures=0, evidence={at=NowMs(),reason="target_changed",members={}} }
+        V.buffJob = job
+        return BuffSlice(job)
+    end)
 end
 
 -- 完整 TXT 投影只能读缓存，不 Acquire/Initialize/改职责/强制采样；报表包含整条链路而非仅 Runtime.enabled。
@@ -348,12 +471,12 @@ function Feature:DescribeDiagnosticDetail()
     local scheduler = S.Scheduler
     local overlay = S.UIV3 and S.UIV3.TeamSacOverlay
     return DeepCopy({projection=self:GetProjection(),settings=V.state,loaded=V.loaded,rosterHeld=V.rosterHeld,auraHeld=V.auraHeld,
-        candidateScan=V.candidateScan or {available=false,reason="not_scanned"},auraScan=V.auraScan or {available=false,reason="not_scanned"},
+        candidateScan=V.candidateScan or {available=false,reason="not_scanned"},auraScan=V.auraScan or {available=false,reason="not_scanned"},targetScan=V.targetScan,
         candidates=V.candidates,lastMatched=V.lastMatched,roster=roster and roster:GetSnapshot(),
         rosterHealth=roster and roster.GetHealth and roster:GetHealth(),auraHealth=aura and aura.GetHealth and aura:GetHealth(),
         scheduler=scheduler and scheduler.GetHealth and scheduler:GetHealth(),backlog=scheduler and scheduler.DescribeBacklog and scheduler:DescribeBacklog(),
         overlay=overlay and overlay:Describe(),expectedBuffIds=SAC_BUFF_IDS,
-        limits={roster=MAX_ROSTER,candidates=MAX_CANDIDATES,auras=MAX_AURAS,staleMs=ACTIVE_STALE_MS}})
+        limits={roster=MAX_ROSTER,candidates=MAX_ROSTER,classPerSlice=CLASS_SLICE,buffsPerSlice=BUFF_SLICE,auras=MAX_AURAS,staleMs=ACTIVE_STALE_MS}})
 end
 
 function Feature:GetHealth()
@@ -371,11 +494,14 @@ function Feature:RegisterDiagnosticProviders()
 end
 Feature:RegisterDiagnosticProviders()
 
-local function ScheduleAuraEdge()
+ScheduleAuraEdge=function()
     if V.running ~= true or V.candidateCount <= 0 or S.Scheduler == nil or type(S.Scheduler.AddOneShot) ~= "function" then return true end
     if S.Scheduler.tasks and S.Scheduler.tasks[AURA_EDGE_TASK] ~= nil then return true end -- Buff 高频边沿合并到第一次到达后的120ms，不能反复重置延迟导致任务永远等不到执行。
-    local ok = S.Scheduler:AddOneShot(AURA_EDGE_TASK, 120, function()
-        if V.running == true then Feature:ScanSacAuras("buff_update") end
+    local now=NowMs()
+    local delay=math.max(1,120-(now-(V.lastAuraEdgeAt or (now-120))))
+    local add=S.Scheduler.AddHighFrequencyOneShot or S.Scheduler.AddOneShot
+    local ok = add(S.Scheduler,AURA_EDGE_TASK,delay,function()
+        if V.running == true then V.lastAuraEdgeAt=NowMs();return Feature:ScanSacAuras("buff_update") end
     end, Feature, "P2", 1)
     if ok == true and type(S.Scheduler.SetTaskModule) == "function" then S.Scheduler:SetTaskModule(AURA_EDGE_TASK, Feature.Id, true) end
     return ok == true
@@ -400,13 +526,18 @@ function Feature:StartSacObservation(reason)
     end
     V.auraHeld = true
     V.running = true
+    V.targetDirty = true
 
     if S.Events ~= nil and type(S.Events.SubscribeInternal) == "function" then
         S.Events:SubscribeInternal("v3.team_roster.updated", V.eventOwner, function() Feature:ScanSacCandidates("roster_updated") end)
     end
     if S.Events ~= nil and type(S.Events.SubscribeOptional) == "function" then
+        V.targetEvents = S.Events:SubscribeOptional("TARGET_CHANGED", V.eventOwner, TargetChanged)
         -- BUFF_UPDATE 仅加速刷新；可选事件缺失时，1.2s 有界安全扫描仍为权威。
-        S.Events:SubscribeOptional("BUFF_UPDATE", V.eventOwner, function() ScheduleAuraEdge() end)
+        S.Events:SubscribeOptional("BUFF_UPDATE", V.eventOwner, function(_,action,target)
+            -- Native 的第二个参数可能明确指向坐骑/载具；两者都不是团队成员。缺参或未知仍按原窗口补采。
+            if target ~= "mate" and target ~= "slave" then ScheduleAuraEdge() end
+        end)
     end
     if S.Scheduler == nil or type(S.Scheduler.AddTask) ~= "function" then
         local stopped, stopErr = self:StopSacObservation("scheduler_missing")
@@ -426,10 +557,17 @@ function Feature:StartSacObservation(reason)
 end
 
 local function QuiesceSacObservation(reason)
+    V.classJob,V.buffJob,V.lastAuraEdgeAt=nil,nil,nil
+    V.targetDirty,V.targetEvents,V.targetName=nil,nil,nil
+    V.targetScan=nil
+    V.candidateOrder,V.candidateByName,V.lastMatched={},{},{}
     if S.Scheduler ~= nil then
         S.Scheduler:RemoveTask(CANDIDATE_TASK)
         S.Scheduler:RemoveTask(AURA_TASK)
         S.Scheduler:RemoveTask(AURA_EDGE_TASK)
+        S.Scheduler:RemoveTask(CLASS_SLICE_TASK)
+        S.Scheduler:RemoveTask(BUFF_SLICE_TASK)
+        S.Scheduler:RemoveTask(TARGET_TASK)
     end
     if S.Events ~= nil then
         if type(S.Events.UnsubscribeOwner) == "function" then S.Events:UnsubscribeOwner(V.eventOwner) end
@@ -648,6 +786,10 @@ function Feature:Disable(reason)
     local stopped, stopErr = self:StopSacObservation("feature_disable")
     if stopped ~= true then return false, stopErr end
     return BaseDisable(self, reason)
+end
+
+function Feature:GetSacOverlaySettings()
+    return V.state.sacEnabled == true, V.state.sacRefreshMs or 50
 end
 
 function Feature:GetProjection()

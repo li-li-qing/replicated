@@ -158,13 +158,29 @@ function A:RequestFinalizeDeath(noticeAt, noticeSequence)
     return true
 end
 
-function A:PruneIncoming(now)
-    local settings = F:GetSettings()
+function A:PruneIncoming(now, settings)
+    settings = settings or F:GetSettings()
     local keepMs = math.max(15000, tonumber(settings.windowMs) or 10000) + 3000
     local cutoff = now - keepMs
-    while #self.incoming > 0 and ((tonumber(self.incoming[1].time) or 0) < cutoff or #self.incoming > self.maxIncoming) do
-        table.remove(self.incoming, 1)
+    local queue = self.incoming
+    local head, count = queue.head or 1, queue.count or #queue
+    while count > 0 and (tonumber(queue[head].time) or 0) < cutoff do
+        queue[head] = nil
+        head, count = head % self.maxIncoming + 1, count - 1
     end
+    queue.head, queue.count = head, count
+end
+
+local function IncomingAt(queue, offset, capacity)
+    return queue[((queue.head or 1) - 1 + offset) % capacity + 1]
+end
+
+function A:GetIncomingSnapshot()
+    local queue, rows = self.incoming, {}
+    for offset = 0, (queue.count or #queue) - 1 do
+        rows[#rows + 1] = DeepCopy(IncomingAt(queue, offset, self.maxIncoming))
+    end
+    return rows
 end
 
 function A:SampleDebuffs(now, force)
@@ -265,7 +281,10 @@ function A:OnCombatFact(fact)
     if source == "" then source = "未知来源" end
     local ability = Trim(fact.abilityName)
     if ability == "" or ability == "HEALTH" then ability = fact.environmental == true and "环境伤害" or "普通攻击" end
-    self.incoming[#self.incoming + 1] = {
+    local queue = self.incoming
+    local head, count = queue.head or 1, queue.count or #queue
+    local slot = (head - 1 + count) % self.maxIncoming + 1
+    queue[slot] = {
         time = now,
         sequence = math.max(0, tonumber(fact.sequence) or 0),
         source = source,
@@ -276,8 +295,10 @@ function A:OnCombatFact(fact)
         amount = amount,
         environmental = fact.environmental == true and true or nil,
     }
+    if count == self.maxIncoming then queue.head = head % self.maxIncoming + 1
+    else queue.count = count + 1 end
     self.incomingAccepted = self.incomingAccepted + 1
-    self:PruneIncoming(now)
+    self:PruneIncoming(now, settings)
     if settings.showDebuffs == true then self:RequestDebuffSample(now) end
 end
 
@@ -300,7 +321,9 @@ function A:FinalizeDeath(noticeAt, noticeSequence)
     local anchorAt = noticeAt
     local cutoff = anchorAt - settings.windowMs
     local events, total = {}, 0
-    for _, event in ipairs(self.incoming) do
+    local queue = self.incoming
+    for offset = 0, (queue.count or #queue) - 1 do
+        local event = IncomingAt(queue, offset, self.maxIncoming)
         local at = tonumber(event.time) or 0
         -- 死亡通知和伤害可以先后倒置；派发序号不是伤害所属死亡的边界，按同一有界收尾区间接收。
         if at >= cutoff and at <= noticeAt + DEATH_SETTLE_MS then
@@ -460,7 +483,7 @@ function A:GetHealth()
     return {
         ok = true,
         revision = self.revision,
-        incoming = #self.incoming,
+        incoming = self.incoming.count or #self.incoming,
         debuffSamples = #self.debuffSamples,
         history = #F.State.history.entries,
         volatile = self.volatileRecord ~= nil,

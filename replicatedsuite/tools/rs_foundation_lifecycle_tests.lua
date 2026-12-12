@@ -151,6 +151,53 @@ Test("explicit resume clears breaker window but retains cumulative failures", fu
     Equal(Q:GetTaskState("fault").faultedAtMs, nil, "manual resume kept stale breaker")
     Equal(Q:GetTaskState("fault").failureTotal, 3); assert(Q:RunTask("fault"))
 end)
+Test("healthy frames visit the task list only once while visual cadence stays exact", function()
+    local S, Tick = Boot()
+    local Q, visual, background = S.Scheduler, 0, 0
+    dofile("core/rs_frame_budget.lua")
+    for i = 1, 24 do
+        assert(Q:AddTask("background" .. i, 200 + i * 31, function() background = background + 1 end))
+    end
+    for i = 1, 6 do
+        assert(Q:AddHighFrequencyTask("visual" .. i, 1, function() visual = visual + 1 end))
+    end
+    assert(Q:Start())
+    local originalPairs, visits = pairs, 0
+    pairs = function(rows)
+        if rows ~= Q.tasks then return originalPairs(rows) end
+        return function(source, key)
+            local nextKey, value = next(source, key)
+            if nextKey ~= nil then visits = visits + 1 end
+            return nextKey, value
+        end, rows, nil
+    end
+    local ok, err = pcall(function() for _ = 1, 600 do Tick(16) end end)
+    pairs = originalPairs
+    assert(ok, err)
+    Equal(visual, 3600, "visual callback lost a frame")
+    Equal(background, 450, "background callback count changed")
+    Equal(visits, 18000, "healthy tasks were revisited for fault recovery")
+end)
+Test("retired fault rows cannot recover through replacement removal or restart", function()
+    local S = Boot()
+    local Q, ran = S.Scheduler, 0
+    local function Break(name)
+        assert(Q:AddTask(name, 50, function() error("injected fault") end))
+        for _ = 1, 3 do assert(not Q:RunTask(name)) end
+    end
+    Break("replaced")
+    Break("removed")
+    Break("stopped")
+    assert(Q:AddTask("replaced", 50, function() ran = ran + 1 end))
+    assert(Q:RemoveTask("removed"))
+    Equal(Q:RecoverFaultedTasks(2000), 1, "retired faults affected current registrations")
+    assert(Q:RunTask("replaced")); Equal(ran, 1)
+    Break("stopped")
+    Q:Stop()
+    assert(Q:AddTask("stopped", 50, function() ran = ran + 1 end))
+    Equal(Q:RecoverFaultedTasks(99999), 0, "retired epoch still held failed task")
+    assert(Q:RunTask("stopped")); Equal(ran, 2)
+end)
 Test("same-name replacement waits for next frame", function()
     local S, Tick = Boot(); local Q, called = S.Scheduler, 0
     Q:AddOneShot("a", 50, function()
@@ -355,6 +402,235 @@ Test('global bridge refuses unreleaseable registration and parks a rejected rele
     callback();E:ReleaseUnusedGlobalBridges();assert(releases==1)
     assert(E:SubscribeGlobalOptional('TOGGLE_COMMUNITY',owner,function()end)==false and registrations==1)
     E:Stop();assert(releases==1)
+end)
+Test("single-argument internal publishes keep warm scratch bounded and nested nil exact", function()
+    local S = Boot()
+    local E, called, nested = S.Events, 0, 0
+    local owner = {}
+    assert(E:SubscribeInternal("pvp_motion",owner,function(actual, ...)
+        assert(actual == owner and select("#",...) == 1)
+        local value = ...
+        if value == "outer" then
+            Equal(E:Publish("pvp_motion",nil),1)
+            nested=nested+1
+        else assert(value==nil or value=="position") end
+        called=called+1
+    end))
+    Equal(E:Publish("pvp_motion","outer"),1)
+    for _ = 1, 20 do Equal(E:Publish("pvp_motion","position"),1) end
+    collectgarbage("collect"); collectgarbage("stop")
+    local before = collectgarbage("count")
+    local ok, err = pcall(function()
+        for _ = 1, 4000 do Equal(E:Publish("pvp_motion","position"),1) end
+    end)
+    local delta = collectgarbage("count") - before
+    collectgarbage("restart")
+    assert(ok,err)
+    Equal(called,4022); Equal(nested,1)
+    print(string.format("INTERNAL EVENT ALLOCATION calls=4000 transient_kib=%.3f",delta))
+    assert(delta < 32, "warm single-argument publishes still allocate per callback: " .. delta .. " KiB")
+end)
+Test("single-argument cancellation and errors release borrowed callback arguments", function()
+    local S = Boot()
+    local E, owner, payload = S.Events, {}, {}
+    local weak = setmetatable({payload,owner},{__mode="v"})
+    local oldTail, newTail=0,0
+    assert(E:SubscribeInternal("pvp_motion",owner,function(actual,arg)
+        Equal(actual,owner); Equal(arg,payload)
+        E:Stop()
+        assert(E:SubscribeInternal("pvp_motion",{},function(_,fresh) Equal(fresh,"new");newTail=newTail+1 end))
+        Equal(E:Publish("pvp_motion","new"),1)
+        error("expected retired callback error")
+    end))
+    assert(E:SubscribeInternal("pvp_motion",{},function()oldTail=oldTail+1 end))
+    Equal(E:Publish("pvp_motion",payload),0)
+    Equal(oldTail,0); Equal(newTail,1)
+    assert(S.LastInternalEventError.error:find("expected retired callback error",1,true))
+    payload,owner=nil,nil
+    collectgarbage("collect"); collectgarbage("collect")
+    assert(weak[1]==nil and weak[2]==nil,"scratch retained old owner or payload")
+end)
+Test("frame budget alternates two records without changing prior-frame accounting", function()
+    local S = Boot()
+    dofile("core/rs_frame_budget.lua")
+    local B, records = S.FrameBudget, {}
+    local prevGranted,prevDt
+    local function Frame(index)
+        local dt=index%2==0 and 19 or 79
+        local expected=index%2==0 and "Normal" or "Critical"
+        Equal(B:BeginFrame(dt,"Normal",index%6),expected)
+        records[B.current],records[B.previous]=true,true
+        if index>1 then
+            Equal(B.previous.serial,index-1); Equal(B.previous.granted,prevGranted)
+            Equal(B.previous.frameDtMs,prevDt); Equal(B.previous.pendingAfter,(index-1)%8)
+        end
+        Equal(B:Describe().granted,0); Equal(B:Describe().pendingAfter,0)
+        local granted,reason=B:Request("visual",1,1,0,0,"highfrequency")
+        Equal(granted,true); Equal(reason,"critical")
+        local second, why=B:Request("background",4,6,0,0,"background")
+        Equal(second,index%2==0); Equal(why,index%2==0 and "budget" or "credits")
+        B:EndFrame(index%8)
+        local current=B:Describe()
+        Equal(current.visualGranted,1); Equal(current.granted,second and 2 or 1)
+        Equal(current.pendingAfter,index%8); Equal(current.serial,index)
+        prevGranted,prevDt=current.granted,dt
+    end
+    for index=1,600 do Frame(index) end
+    local count=0;for _ in pairs(records) do count=count+1 end
+    Equal(count,2,"frame budget allocated new records")
+end)
+Test("continuous Lua heap samples are read-only and bounded by the minute history", function()
+    local S = Boot()
+    local at, reads, original = 0, 0, collectgarbage
+    S.NowMs = function() return at end
+    dofile("core/rs_performance.lua")
+    local monitor = S.PerformanceMonitor
+    local ok, err = pcall(function()
+        _G.collectgarbage = function(mode)
+            assert(mode == "count")
+            reads = reads + 1
+            return 2000 + reads
+        end
+        assert(monitor:StartContinuous())
+        for minute = 1, 33 do
+            for frame = 1, 10 do
+                at = at + 6000
+                monitor:BeginFrame(16,0)
+                monitor:EndFrame(16,0)
+            end
+        end
+        assert(monitor:StopCapture())
+        local snapshot = monitor:GetMonitoringSnapshot()
+        Equal(reads,34); Equal(snapshot.startLuaHeapKiB,2001); Equal(#snapshot.history,30)
+        Equal(snapshot.windowsEvicted,3); Equal(snapshot.history[30].luaHeapKiB,2034)
+        _G.collectgarbage = function() error("unavailable") end
+        assert(monitor:StartContinuous())
+        at = at + 60000
+        monitor:BeginFrame(16,0); monitor:EndFrame(16,0)
+        snapshot = monitor:GetMonitoringSnapshot()
+        assert(snapshot.startLuaHeapKiB==nil and snapshot.history[1].luaHeapKiB==nil)
+    end)
+    _G.collectgarbage = original
+    assert(ok,err)
+end)
+Test("warm native Buff events reuse scratch while delivering every listener and metric", function()
+    local S = Boot()
+    local E, seen = S.Events, 0
+    dofile("core/rs_performance.lua")
+    for index = 1, 3 do
+        local id = { Id = "buff_fixture_" .. index }
+        assert(E:Subscribe("BUFF_UPDATE", id, function(owner, ...)
+            Equal(owner,id)
+            local count=select("#",...)
+            if count==4 then
+                local unit,unused,applying,tail=...
+                assert(unit==51 and unused==nil and applying==false and tail==nil)
+            else Equal(count,0) end
+            seen=seen+1
+        end))
+    end
+    assert(E:Start())
+    local native=assert(E.host.handlers.OnEvent)
+    for _=1,20 do native(E.host,"BUFF_UPDATE",51,nil,false,nil);native(E.host,"BUFF_UPDATE") end
+    collectgarbage("collect"); collectgarbage("stop")
+    local before=collectgarbage("count")
+    local ok,err=pcall(function()
+        for _=1,2000 do native(E.host,"BUFF_UPDATE",51,nil,false,nil);native(E.host,"BUFF_UPDATE") end
+    end)
+    local delta=collectgarbage("count")-before
+    collectgarbage("restart")
+    assert(ok,err)
+    Equal(seen,12120)
+    Equal(S.PerformanceMonitor.outside.executed,12120)
+    for index=1,3 do Equal(S.PerformanceMonitor.labels["event:BUFF_UPDATE:buff_fixture_"..index].calls,4040) end
+    print(string.format("NATIVE EVENT ALLOCATION calls=4000 transient_kib=%.3f",delta))
+    assert(delta<32,"warm short native events still allocate their argument or closure: "..delta.." KiB")
+end)
+Test("native nested short and long events preserve all slots and release a retired payload", function()
+    local S=Boot()
+    local E,payload=S.Events,{}
+    local weak=setmetatable({payload},{__mode="v"})
+    local first,second,tail={},{},{}
+    local short,long,oldTail,newTail=0,0,0,0
+    assert(E:Subscribe("long",tail,function(_, ...)
+        Equal(select("#",...),6)
+        local a,b,c,d,e,f=...
+        assert(a==nil and b==false and c==41 and d==nil and e=="long" and f==nil)
+        long=long+1
+    end))
+    assert(E:Subscribe("short",second,function(_, ...)
+        Equal(select("#",...),4)
+        local depth,b,flag,z=...
+        assert(b==nil and flag==false and z==nil)
+        if depth>0 then E:Dispatch("short",depth-1,nil,false,nil) end
+        E:Dispatch("long",nil,false,41,nil,"long",nil)
+        short=short+1
+    end))
+    E:Dispatch("short",11,nil,false,nil)
+    Equal(short,12);Equal(long,12)
+    assert(E:Subscribe("reset",first,function(_, ...)
+        Equal(select("#",...),3)
+        local arg,middle,last=...
+        assert(arg==payload and middle==nil and last==false)
+        E:Stop()
+        assert(E:Subscribe("reset",{},function(_,fresh)
+            Equal(fresh,"new");newTail=newTail+1
+        end))
+        E:Dispatch("reset","new")
+        error("old native callback")
+    end))
+    assert(E:Subscribe("reset",tail,function()oldTail=oldTail+1 end))
+    E:Dispatch("reset",payload,nil,false)
+    Equal(oldTail,0);Equal(newTail,1)
+    assert(S.LastEventError.error:find("old native callback",1,true))
+    payload=nil
+    collectgarbage("collect");collectgarbage("collect")
+    assert(weak[1]==nil,"working frame retained a released native payload")
+end)
+Test("callback counting stays bounded through two hours of changing sources", function()
+    local S=Boot()
+    dofile("core/rs_performance.lua")
+    local P=S.PerformanceMonitor
+    local scans,maxSeen=0,0
+    local original=pairs
+    local function Size(t)
+        local count=0
+        for _ in original(t) do count=count+1 end
+        return count
+    end
+    local function Burst(record,minute)
+        for i=1,64 do
+            local suffix=minute.."/"..i
+            P:End(P:Begin("test/"..suffix,"module/"..suffix))
+        end
+        maxSeen=math.max(maxSeen,Size(record.seen),Size(record.moduleSeen))
+        assert(#record.labels<=12 and #record.modules==12 and record.executed==64)
+    end
+    assert(P:StartContinuous())
+    local ok,err=pcall(function()
+        _G.pairs=function(t)
+            if t==P.labels or t==P.capture.labels or t==P.capture.modules then scans=scans+1 end
+            return original(t)
+        end
+        for minute=1,120 do
+            Burst(P.outside,minute*2)
+            S.AdvanceClock(60000);P:BeginFrame(16,0);Burst(P.current,minute*2+1);P:EndFrame(16,0)
+        end
+    end)
+    _G.pairs=original
+    assert(ok,err)
+    local function Total(rows)
+        local sum=0
+        for _,r in pairs(rows) do sum=sum+r.calls end
+        return sum
+    end
+    print(("MONITOR_SOAK callbacks=15360 table_scans=%d max_frame_sources=%d"):format(scans,maxSeen))
+    assert(scans==0 and maxSeen==12)
+    assert(Size(P.labels)==128 and Size(P.capture.modules)==128 and Size(P.capture.labels)==128)
+    assert(Total(P.labels)==15360 and Total(P.capture.modules)==15360 and Total(P.capture.labels)==15360)
+    assert(P.capture.labels.other.calls==15360-127 and #P.capture.history==30)
+    assert(P:StopCapture());assert(P:StartCapture(5))
+    P:End(P:Begin("test/2/1","fresh"));assert(P.capture.labels["test/2/1"].calls==1 and Size(P.capture.modules)==1)
 end)
 print("FOUNDATION LIFECYCLE RESULT " .. passed .. " passed / " .. failed .. " failed (" .. _VERSION .. ")")
 if failed > 0 then error("foundation lifecycle failures: " .. failed) end

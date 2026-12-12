@@ -158,16 +158,16 @@ G:RegisterSequenceCase("v3_m15_6_combat_bus_pair_dedup", function()
     local bus = S.Services and S.Services.CombatEventBusV3 or nil
     if type(bus) ~= "table" or type(bus._IsCrossHostDuplicate) ~= "function" then return Fail("pair_dedup_contract") end
     local saved = {
-        pairDedup = bus.pairDedup, pairOrder = bus.pairOrder, pairHead = bus.pairHead, pairSerial = bus.pairSerial,
+        pairDedup = bus.pairDedup, pairOldest = bus.pairOldest, pairNewest = bus.pairNewest,
         pairPendingCount = bus.pairPendingCount, pairMax = bus.pairMax, pairTtlMs = bus.pairTtlMs,
         duplicates = bus.globalCrossHostDuplicates, evicted = bus.globalCrossHostEvicted,
     }
     local function Restore()
-        bus.pairDedup, bus.pairOrder, bus.pairHead, bus.pairSerial = saved.pairDedup, saved.pairOrder, saved.pairHead, saved.pairSerial
+        bus.pairDedup, bus.pairOldest, bus.pairNewest = saved.pairDedup, saved.pairOldest, saved.pairNewest
         bus.pairPendingCount, bus.pairMax, bus.pairTtlMs = saved.pairPendingCount, saved.pairMax, saved.pairTtlMs
         bus.globalCrossHostDuplicates, bus.globalCrossHostEvicted = saved.duplicates, saved.evicted
     end
-    bus.pairDedup, bus.pairOrder, bus.pairHead, bus.pairSerial, bus.pairPendingCount = {}, {}, 1, 0, 0
+    bus.pairDedup, bus.pairOldest, bus.pairNewest, bus.pairPendingCount = {}, nil, nil, 0
     bus.pairMax, bus.pairTtlMs, bus.globalCrossHostDuplicates, bus.globalCrossHostEvicted = 8, 50, 0, 0
     local function Run()
         if bus:_IsCrossHostDuplicate("UI", "same", 1000) ~= false then return Fail("pair_ui_1") end
@@ -180,7 +180,9 @@ G:RegisterSequenceCase("v3_m15_6_combat_bus_pair_dedup", function()
             if bus:_IsCrossHostDuplicate("UI", "hot", at) ~= false then return Fail("pair_hot_ui") end
             if bus:_IsCrossHostDuplicate("UIParent", "hot", at + 1) ~= true then return Fail("pair_hot_parent") end
         end
-        if tonumber(bus.pairPendingCount) ~= 0 or #bus.pairOrder > 8 then return Fail("pair_backing_order_unbounded") end
+        if tonumber(bus.pairPendingCount) ~= 0 or bus.pairOldest ~= nil or bus.pairNewest ~= nil or next(bus.pairDedup) ~= nil then
+            return Fail("pair_backing_order_unbounded")
+        end
         return true
     end
     local okRun, result, err = xpcall(Run, S.SafeTraceback or function(value) return tostring(value) end)

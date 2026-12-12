@@ -32,11 +32,12 @@ dofile('services/rs_status_classification_v3.lua')
 dofile('data/rs_status_tracking_catalog.lua')
 local C = S.Services.StatusClassificationV3
 Test('registry resource kind is not polarity', function()
-    assert(S.GameIds.Buff.ById[21].resourceKind == 'buff')
-    assert(S.GameIds.Buff.ById[21].effectCategory == 'unknown')
+    assert(S.GameIds.Buff.ById[3842].resourceKind == 'buff')
+    assert(S.GameIds.Buff.ById[3842].effectCategory == 'unknown')
 end)
-Test('native debuff outranks static registry', function()
-    assert(C:ClassifyEntry({id=21,sources={debuff=true}},{}).category == 'debuff')
+Test('native polarity outranks a different static category', function()
+    assert(C:ClassifyId(21,{}).category == 'debuff')
+    assert(C:ClassifyEntry({id=21,sources={buff=true}},{}).category == 'buff')
 end)
 Test('unknown and hidden-only stay unknown', function()
     assert(C:ClassifyId(987654321,{}).category == 'unknown')
@@ -105,14 +106,14 @@ Test('historical hook rejects wrong identity and future generation', function()
     old=store.rebuildCanonicalForIntegrity({},'bogus',nil,{__rsmeta={store='v3.buff_display',owner='v3.buff_display',framework=3,schema=9}})
     assert(old==nil)
 end)
-Test('catalog includes current 425 effects 14 trees and 463 skills', function()
+Test('catalog includes 425 class effects and reviewed categories', function()
     local c=S.Data.StatusTrackingCatalogV3
-    -- 2026-09-28 核对的数据包含后来人工确认的状态 ID 和控制免疫条目；精确数量作为回归哨兵，不能把 2026-09-12 的 393/464 快照继续当作当前事实。
-    assert(c.counts.effects==425,'effect count '..tostring(c.counts.effects))
+    assert(#c.Packs.all.entries==425)
+    assert(c.counts.effects==516,'effect count '..tostring(c.counts.effects))
     assert(c.counts.trees==14 and c.counts.skills==463,'catalog counts drifted')
     assert(c.Packs['tree:joy'] and #c.Packs['tree:joy'].entries==0)
     assert(#c.Packs.control.entries>0)
-    assert(c.ByEffectId[21].category=='unknown')
+    assert(c.ByEffectId[21].category=='debuff' and c.ByEffectId[3842].category=='unknown')
 end)
 local disk={};local writes=0
 S.Api={LoadData=function(_,key) return Copy(disk[key]) end,
@@ -127,10 +128,14 @@ Test('builtin import uses four-write generation transaction and persistent scope
     -- 追踪存储先写未激活的 player、target、meta，再发布 manifest。四次物理写入有意保留，manifest 发布才是提交点。
     assert(writes==before+4,'tracking generation transaction write count changed: '..tostring(writes-before))
     assert(type(result)=='table' and result.total==850,'current all-pack channel total changed')
-    assert(#F.State.settings.tracked.player.auto==388 and #F.State.settings.tracked.target.auto==388)
-    assert(#F.State.settings.tracked.player.buff==25 and #F.State.settings.tracked.player.debuff==12
-        and #F.State.settings.tracked.target.buff==25 and #F.State.settings.tracked.target.debuff==12,
-        'current classified/auto lane split changed')
+    local expected={buff=0,debuff=0,auto=0}
+    for _,row in ipairs(S.Data.StatusTrackingCatalogV3.Packs.all.entries) do
+        local bucket=row.category=='unknown' and 'auto' or row.category
+        expected[bucket]=expected[bucket]+1
+    end
+    for category,count in pairs(expected) do
+        assert(#F.State.settings.tracked.player[category]==count and #F.State.settings.tracked.target[category]==count)
+    end
     local count=#F.State.settings.tracked.player.auto
     assert(F:ImportBuiltinPack('all',false))
     assert(#F.State.settings.tracked.player.auto==count and #F.State.settings.tracked.target.auto==count)
@@ -171,10 +176,10 @@ Test('freeze captures all scopes independent of live HUD and releases lease', fu
     assert(#F:GetManagementProjection({view='frozen'})==3,'untrack removed captured row')
     assert(F:ClearFrozenRows());assert(#F:GetManagementProjection({view='live'})==0)
 end)
-Test('tracked view contains inactive entries and uses revision cache', function()
-    Reset();assert(F:SetTrackedId(21,'auto',true))
+Test('tracked view contains inactive pending entries and uses revision cache', function()
+    Reset();assert(F:SetTrackedId(3842,'auto',true))
     local rows,key=F:GetManagementProjection({view='tracked'})
-    assert(#rows==1 and rows[1].name~='21' and rows[1].trackedBucket=='multi'
+    assert(#rows==1 and rows[1].id==3842 and rows[1].category=='unknown' and rows[1].trackedBucket=='multi'
         and rows[1].trackedText:find('自身·自动',1,true) and rows[1].trackedText:find('目标·自动',1,true))
     local second,key2=F:GetManagementProjection({view='tracked'})
     assert(rows==second and key==key2)
@@ -244,7 +249,7 @@ end)
 Test('management health exposes schema catalog and cooldown runtime state',function()
     local health=F:GetHealth()
     assert(health.schemaVersion==8 and type(health.management)=='table' and type(health.management.tracked.player)=='table')
-    assert(health.management.catalog.effectCount==425)
+    assert(health.management.catalog.effectCount==S.Data.StatusTrackingCatalogV3.counts.effects)
     -- 此隔离宿主未加载 CooldownObservationV3，应报告 unavailable；完整 TOC 使用仅以 Skill ID 为键的原生 native_v4。
     -- 旧的事件耦合 native_v1/v2/v3 不再属于当前契约。
     assert(health.management.cooldownRuntime=='unavailable' or health.management.cooldownRuntime=='native_v4')

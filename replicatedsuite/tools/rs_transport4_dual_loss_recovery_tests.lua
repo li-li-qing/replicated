@@ -33,10 +33,13 @@ local function LegacyMutate(P,mutator,delayMs,reason,durable)
 end
 local function LegacyPackFixture(F,P,key)
  local catalog=ReplicatedSuite.Data.StatusTrackingCatalogV3;local pack=assert(catalog.Packs[key])
+ local version=2
  return LegacyMutate(P,function()
   for _,entry in ipairs(pack.entries)do
-   if entry.kind=='effect'then
-    local category=entry.category;if category~='buff'and category~='debuff'then category='auto'end
+   if entry.kind=='effect'and entry.introducedVersion<=version then
+    local category=entry.category
+    if entry.categoryVersion and entry.categoryVersion>version then category=entry.previousCategory end
+    if category~='buff'and category~='debuff'then category='auto'end
     for _,scope in ipairs({'player','target'})do
      local list=F.State.settings.tracked[scope][category];local exists=false
      for _,id in ipairs(list)do if id==entry.id then exists=true;break end end
@@ -44,14 +47,14 @@ local function LegacyPackFixture(F,P,key)
     end
    end
   end
-  F.State.settings.library.catalogVersion=catalog.version;F.State.settings.library.importedPacks[key]=catalog.version
+  F.State.settings.library.catalogVersion=version;F.State.settings.library.importedPacks[key]=version
   return true
  end)
 end
 Test('both migrated scope twins missing same v4 chunk recover from exact imported catalog candidate',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'recommended',false))
+ assert(LegacyPackFixture(F,P,'recommended'))
  local key=st.resolvedKey;local raw=io.disk[key]
  assert(raw.__rsmeta.schema==8 and raw.__rsmeta.transportVersion==4)
  assert(raw.payload.settings.library.importedPacks.recommended==2)
@@ -73,7 +76,7 @@ end)
 Test('legacy all watermark with 392-vector recovers from exact recommended superset candidate',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'recommended',false))
+ assert(LegacyPackFixture(F,P,'recommended'))
  assert(LegacyMutate(P,function()
   F.State.settings.library.importedPacks={all=1}
   F.State.settings.library.catalogVersion=1
@@ -91,7 +94,7 @@ Test('legacy all watermark with 392-vector recovers from exact recommended super
  local fs=freshP:GetStore('v3.buff_display')
  assert(fs.lastPhysicalTransportRepairOk==true)
  local probe=tostring(fs.lastPhysicalTransportRepairProbe or '')
- assert(probe:find('pack:recommended',1,true),'recommended candidate probe missing: '..probe)
+ assert(probe:find('recommended_fallback',1,true),'legacy recommended candidate probe missing: '..probe)
  assert(freshP:Flush('v3.buff_display'))
  assert(fio.disk[fs.resolvedKey].__rsmeta.transportVersion==5)
 end)
@@ -100,7 +103,7 @@ end)
 Test('legacy all fallback refuses same-count candidate when surviving chunks differ',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'recommended',false))
+ assert(LegacyPackFixture(F,P,'recommended'))
  assert(LegacyMutate(P,function()
   F.State.settings.library.importedPacks={all=1}
   F.State.settings.library.catalogVersion=1
@@ -119,7 +122,7 @@ end)
 Test('catalog candidate never repairs when surviving chunks do not match catalog',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'recommended',false))
+ assert(LegacyPackFixture(F,P,'recommended'))
  local raw=io.disk[st.resolvedKey]
  raw.payload.settings.tracked.player.auto.p1=raw.payload.settings.tracked.player.auto.p1:gsub('^%d+','99999')
  raw.payload.settings.tracked.player.auto.p25=nil
@@ -131,12 +134,12 @@ Test('catalog candidate never repairs when surviving chunks do not match catalog
 end)
 
 
-Test('synthetic current catalog: imported watermarks union 392 but tracked vector 388 recovers exact all pack',function()
+Test('legacy v2 catalog: imported watermarks union 392 but tracked vector 388 recovers exact all pack',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
  -- 复现真实持久化语义，不能把 importedPacks 当作当前选择：用户曾导入全部和隐藏包，保留水印后又显式移除了隐藏 ID。
- assert(LegacyPackFixture(F,P,'all',false))
- assert(LegacyPackFixture(F,P,'hidden',false))
+ assert(LegacyPackFixture(F,P,'all'))
+ assert(LegacyPackFixture(F,P,'hidden'))
  local hidden=ReplicatedSuite.Data.StatusTrackingCatalogV3.Packs.hidden
  assert(hidden and #hidden.entries==4)
  assert(LegacyMutate(P,function()
@@ -169,7 +172,7 @@ end)
 Test('static all candidate cannot overwrite a user change hidden entirely inside the missing chunk',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'all',false))
+ assert(LegacyPackFixture(F,P,'all'))
  assert(LegacyMutate(P,function()
   for _,scope in ipairs({'player','target'}) do
    local list=F.State.settings.tracked[scope].auto
@@ -195,7 +198,7 @@ end)
 Test('no-candidate failure records bounded vector and first chunk mismatch evidence',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'all',false))
+ assert(LegacyPackFixture(F,P,'all'))
  local raw=io.disk[st.resolvedKey]
  local pa=raw.payload.settings.tracked.player.auto
  local ta=raw.payload.settings.tracked.target.auto
@@ -221,7 +224,7 @@ end)
 Test('deep probe audits missing and malformed chunks on both scoped twins',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'all',false))
+ assert(LegacyPackFixture(F,P,'all'))
  local raw=io.disk[st.resolvedKey]
  local pa=raw.payload.settings.tracked.player.auto
  local ta=raw.payload.settings.tracked.target.auto
@@ -250,10 +253,10 @@ Test('deep probe audits missing and malformed chunks on both scoped twins',funct
 end)
 
 
-Test('observed RU 233 loss topology on current catalog: intact target twin repairs player before fingerprint verification',function()
+Test('observed RU 233 loss topology with v2 catalog: intact target twin repairs player before fingerprint verification',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'all',false))
+ assert(LegacyPackFixture(F,P,'all'))
  -- 历史自定义选择保留 388 个 ID，但 p5 与当前静态全部目录不同。
  assert(LegacyMutate(P,function()
   local base={};for i,id in ipairs(F.State.settings.tracked.player.auto) do base[i]=id end
@@ -289,7 +292,7 @@ end)
 Test('intact twin candidate cannot overwrite legitimate scoped divergence hidden inside damaged player chunks',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'all',false))
+ assert(LegacyPackFixture(F,P,'all'))
  assert(LegacyMutate(P,function()
   local base={};for i,id in ipairs(F.State.settings.tracked.player.auto) do base[i]=id end
   assert(#base==388)
@@ -321,7 +324,7 @@ end)
 Test('fingerprint mismatch on healthy twin falls back to exact catalog reconstruction',function()
  local _,F,P,io=Boot();assert(LegacyLoad(P))
  local st=P:GetStore('v3.buff_display');st.transportVersion=4
- assert(LegacyPackFixture(F,P,'all',false))
+ assert(LegacyPackFixture(F,P,'all'))
  local originalPlayer,originalTarget
  assert(LegacyMutate(P,function()
   local base={};for i,id in ipairs(F.State.settings.tracked.player.auto) do base[i]=id end
