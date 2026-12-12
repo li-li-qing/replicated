@@ -12,6 +12,7 @@ if type(UnitFeature) ~= "table" or type(RangeFeature) ~= "table" then return end
 S.UIV3 = S.UIV3 or {}
 S.UIV3.CombatVisualGuidesV3 = S.UIV3.CombatVisualGuidesV3 or {}
 local P = S.UIV3.CombatVisualGuidesV3
+local Batch = S.UIV3.GuidePointBatch
 P.version = 16
 P.RawViewportSamplingContractVersion = 1
 P.UnitAnchorAcceptanceContractVersion = 1
@@ -32,6 +33,20 @@ P.unitPools = P.unitPools or {}
 P.unitPool = P.unitPool or {} -- 旧分配字段仅保留用于诊断兼容。
 P.rangePools = P.rangePools or {}
 P.rangePool = P.rangePool or {} -- 旧首池别名仅保留用于诊断兼容。
+P.rangeFreeDots = P.rangeFreeDots or {}
+P.rangePendingHides = P.rangePendingHides or {}
+if P.rangeDots == nil then
+    P.rangeDots = {}
+    local knownPool
+    for _, pool in pairs(P.rangePools) do
+        if pool == P.rangePool then knownPool = true end
+        for _, dot in ipairs(pool) do P.rangeDots[#P.rangeDots+1] = dot end
+    end
+    if not knownPool and #P.rangePool > 0 then
+        P.rangePools.legacy = P.rangePool
+        for _, dot in ipairs(P.rangePool) do P.rangeDots[#P.rangeDots+1] = dot end
+    end
+end
 P.eventOwner = P.eventOwner or {}
 P.hostMetrics = P.hostMetrics or {}
 -- 生命周期握手须覆盖漏收事件、Demand 被 ClearAll 但 Feature 仍 enabled，以及获取失败。
@@ -87,6 +102,7 @@ local VISUAL_GUIDE_LIMITS = (S.Constants and S.Constants.VisualGuide) or {}
 local UNIT_LINE_DENSITY_HARD_MIN = math.max(2, math.floor(tonumber(VISUAL_GUIDE_LIMITS.unitLineDensityHardMin) or 2))
 local UNIT_LINE_PAIR_HARD_CAP = math.max(UNIT_LINE_DENSITY_HARD_MIN, math.floor(tonumber(VISUAL_GUIDE_LIMITS.unitLineDensityHardMax) or 160))
 local RANGE_DENSITY_HARD_MAX = math.max(3, math.floor(tonumber(VISUAL_GUIDE_LIMITS.rangeDensityHardMax) or 192))
+local RANGE_TOTAL_POINT_BUDGET = 192 -- 与 RangeAssist Feature 的单批投影总预算一致。
 local UNIT_LINE_TOTAL_BUDGET_FAST = 256
 local UNIT_LINE_TOTAL_BUDGET_MEDIUM = 320
 local UNIT_LINE_TOTAL_BUDGET_NORMAL = 384
@@ -288,9 +304,15 @@ function P:InvalidateVisualDotPresentation(reason)
     local count = 0
     for _, pool in pairs(type(self.unitPools) == "table" and self.unitPools or {}) do
         for _, dot in ipairs(pool) do count = count + InvalidateVisualDot(dot) end
+        -- 环境可能使已隐藏的标签重新出现；下一帧完整核对一次，随后只处理活动前缀变化。
+        pool.activeCount = #pool
+        if #pool > 0 then self.unitHidePending = true end
     end
-    for _, pool in pairs(type(self.rangePools) == "table" and self.rangePools or {}) do
-        for _, dot in ipairs(pool) do count = count + InvalidateVisualDot(dot) end
+    for _, dot in ipairs(self.rangeDots) do count = count + InvalidateVisualDot(dot) end
+    -- 环境恢复可能重置隐藏的 Native 控件；闲置点须补验隐藏后才能复用。
+    for i=#self.rangeFreeDots,1,-1 do
+        self.rangePendingHides[self.rangeFreeDots[i]] = true
+        self.rangeFreeDots[i] = nil
     end
     self.styleRecoveryCount = (tonumber(self.styleRecoveryCount) or 0) + 1
     self.lastStyleRecovery = { reason = tostring(reason or "ui_environment_changed"), dots = count, at = S.NowMs and S.NowMs() or 0 }
@@ -328,7 +350,9 @@ function P:EnsureUnitPairPool(pairKey, count, growthLimit)
         local dot,dotErr=S.UI:CreateLabel(host,"v3_visual_unit_"..pairKey.."_dot_"..tostring(index),".",0,0,1,1,15,"strong","CENTER",false)
         if dot==nil then return nil,dotErr end
         AdoptManualPointTypography(dot)
-        local row={root=dot,drawable=nil,label=true,renderState={visible=false}}; pool[index]=row
+        local row={root=dot,drawable=nil,label=true}; pool[index]=row
+        -- 创建只完成一部分时，本轮末尾也要能隐藏所有已创建的点。
+        pool.activeCount = index
         S.UI:SetVisible(dot,false,self.owner)
         created=created+1
     end
@@ -355,17 +379,60 @@ function P:SetUnitDotVisible(dot, visible)
     return self:SetDotVisible(dot, visible)
 end
 
-function P:HideUnitPools()
-    for _,pool in pairs(self.unitPools) do
-        for _,dot in ipairs(pool) do self:SetUnitDotVisible(dot,false) end
+local function HideRetiredUnitDot(presenter, pool, index)
+    local dot = pool[index]
+    local wasHidden = dot.renderState and dot.renderState.visible == false
+    local changed = presenter:SetUnitDotVisible(dot,false)
+    local accepted = dot.renderState and dot.renderState.visible==false
+    if accepted and not wasHidden and type(S.UI.NativeVisibleReadback)=="function" then
+        local visible,known = S.UI:NativeVisibleReadback(dot.root)
+        if known and visible then
+            -- 宿主隐藏后有效可见性不可判定，重试前清 RSUI 自己的错误成功缓存。
+            if type(S.UI.InvalidateNativeState)=="function" then S.UI:InvalidateNativeState(dot.root,"visible") end
+            dot.renderState.visible=nil
+            accepted=false
+        end
     end
+    if accepted then
+        if pool.pendingHides then pool.pendingHides[index]=nil end
+        return changed
+    end
+    pool.pendingHides=pool.pendingHides or {}
+    pool.pendingHides[index]=true
+    return false
+end
+
+function P:HideUnitPools(active)
+    local writes,pending=0,false
+    for key,pool in pairs(self.unitPools) do
+        local count=active and active[key] or 0
+        local previous=pool.activeCount or #pool
+        if pool.pendingHides then
+            for index in pairs(pool.pendingHides) do
+                if index<=count then pool.pendingHides[index]=nil -- 当前点已获得新的显隐意图。
+                elseif index>previous and HideRetiredUnitDot(self,pool,index) then writes=writes+1 end
+            end
+        end
+        for index=count+1,previous do
+            if HideRetiredUnitDot(self,pool,index) then writes=writes+1 end
+        end
+        pool.activeCount=count
+        if pool.pendingHides and next(pool.pendingHides) ~= nil then pending=true end
+    end
+    self.unitHidePending=pending
+    return writes
 end
 
 function P:EnsurePool(kind, count)
     -- 旧兼容辅助函数仍遵循活跃连线/范围池的真实安全范围，防止未来调用在 Feature 权威层后重新引入废弃 48 点上限。
-    local hardCap = kind == "range" and RANGE_DENSITY_HARD_MAX or UNIT_LINE_PAIR_HARD_CAP
-    count=math.max(0,math.min(hardCap,math.floor(tonumber(count) or 0)))
-    local pool = kind == "unit" and self.unitPool or self.rangePool
+    if kind == "range" then
+        local key = "default"
+        for activeKey,pool in pairs(self.rangePools) do if pool == self.rangePool then key=activeKey;break end end
+        local pool,err = self:EnsureRangePool(key,count)
+        return pool ~= nil,err
+    end
+    count=math.max(0,math.min(UNIT_LINE_PAIR_HARD_CAP,math.floor(tonumber(count) or 0)))
+    local pool = self.unitPool
     local host, err = self:EnsureHost(kind); if host == nil then return false, err end
     for index=1,count do
         local row=pool[index]
@@ -385,38 +452,83 @@ function P:HidePool(pool)
     for _,dot in ipairs(pool) do self:SetDotVisible(dot, false) end
 end
 
+local function ConfirmHidden(widget, owner)
+    if widget == nil then return true end
+    local ui, accepted = S.UI, nil
+    if type(ui.EnsureVisible) == "function" then accepted=ui:EnsureVisible(widget,false,owner)
+    else accepted=ui:SetVisible(widget,false,owner) end
+    if accepted ~= true then return false end
+    -- Show(false) 可能返回最终布尔值；有可靠读回时不能回收仍可见的点。
+    if type(ui.NativeVisibleReadback) == "function" then
+        local visible,known = ui:NativeVisibleReadback(widget)
+        if known and visible then
+            if type(ui.InvalidateNativeState)=="function" then ui:InvalidateNativeState(widget,"visible") end
+            return false
+        end
+    end
+    return true
+end
+
+local function ReleaseRangeDot(presenter, dot)
+    if not ConfirmHidden(dot.root,presenter.owner) then return false end
+    dot.renderState = dot.renderState or {}
+    dot.renderState.visible = false
+    presenter.rangeFreeDots[#presenter.rangeFreeDots+1] = dot
+    return true
+end
+
+function P:HideUnitHost()
+    local childrenHidden=not Batch or Batch:Hide(self.unitBatch)
+    self.unitHostHidePending = not ConfirmHidden(self.unitHost,self.owner) or not childrenHidden
+end
+
+function P:HideRangeHost()
+    self.rangeHostHidePending = not ConfirmHidden(self.rangeHost,self.owner)
+    return not self.rangeHostHidePending
+end
+
 function P:EnsureRangePool(circleKey, count)
     count = math.max(0, math.min(RANGE_DENSITY_HARD_MAX, math.floor(tonumber(count) or 0)))
     local host, err = self:EnsureHost("range"); if host == nil then return nil, err end
     local key = tostring(circleKey or "default"):gsub("[^%w_]", "_")
-    self.rangePools = self.rangePools or {}
     local pool = self.rangePools[key]
-    if type(pool) ~= "table" then pool = {}; self.rangePools[key] = pool end
-    if self.rangePool == nil or #self.rangePool == 0 then self.rangePool = pool end
-    for index = 1, count do
-        local row = pool[index]
-        if type(row) ~= "table" or row.root == nil then
-            local dot, dotErr = S.UI:CreateLabel(host, "v3_visual_range_" .. key .. "_dot_" .. tostring(index), ".", 0, 0, 1, 1, 15, "strong", "CENTER", false)
+    if not pool then pool={}; self.rangePools[key]=pool end
+    if #self.rangePool == 0 then self.rangePool=pool end
+    local needed = count - #pool
+    if needed > #self.rangeFreeDots + math.max(0,RANGE_TOTAL_POINT_BUDGET-#self.rangeDots) then
+        return nil,"range_pool_capacity_pending_hide"
+    end
+    for index=#pool+1,count do
+        local row = table.remove(self.rangeFreeDots)
+        if not row then
+            -- Native 路径属于物理点槽，独立于可更换的圆 ID。
+            local id = "v3_visual_range_slot_" .. tostring(#self.rangeDots+1)
+            local dot, dotErr = S.UI:CreateLabel(host,id,".",0,0,1,1,15,"strong","CENTER",false)
             if dot == nil then return nil, dotErr end
             AdoptManualPointTypography(dot)
-            row = { root = dot, drawable = nil, label = true }; pool[index] = row
+            row = {root=dot,label=true}
+            self.rangeDots[#self.rangeDots+1] = row
             S.UI:SetVisible(dot, false, self.owner)
         end
+        pool[index] = row
     end
     return pool
 end
 
 function P:HideRangePools(active)
-    self.rangePools = self.rangePools or {}
-    for key, pool in pairs(self.rangePools) do
-        if active == nil or active[key] ~= true then self:HidePool(pool) end
+    for dot in pairs(self.rangePendingHides) do
+        if ReleaseRangeDot(self,dot) then self.rangePendingHides[dot]=nil end
     end
-end
-
-local function RangePoolDotCount(rangePools)
-    local total = 0
-    for _, pool in pairs(type(rangePools) == "table" and rangePools or {}) do total = total + #pool end
-    return total
+    for key, pool in pairs(self.rangePools) do
+        local count = active and active[key]
+        if count ~= true then
+            for i=#pool,(count or 0)+1,-1 do
+                local dot=pool[i];pool[i]=nil
+                if not ReleaseRangeDot(self,dot) then self.rangePendingHides[dot]=true end
+            end
+            if not count then self.rangePools[key]=nil end
+        end
+    end
 end
 
 local VISUAL_POINT_SIZE_MIN = tonumber(S.Constants and S.Constants.VisualGuide and S.Constants.VisualGuide.pointSizeMin) or 2
@@ -436,7 +548,7 @@ function P:ResolveHostTransform(host)
         originX = 0, originY = 0, known = false, source = "identity",
     }
     if S.Layout ~= nil and type(S.Layout.GetUiParentLocalOrigin) == "function" then
-        local ok, ox, oy, known = pcall(function() return S.Layout:GetUiParentLocalOrigin(host) end)
+        local ok, ox, oy, known = pcall(S.Layout.GetUiParentLocalOrigin,S.Layout,host,host==self.unitHost)
         if ok and known == true and tonumber(ox) ~= nil and tonumber(oy) ~= nil then
             transform.originX, transform.originY = tonumber(ox), tonumber(oy)
             transform.known, transform.source = true, "layout_host_origin"
@@ -453,7 +565,32 @@ end
 
 -- 同帧一行的字形大小/透明度只解析一次；本地 helper 只接收已解析样式，
 -- 仍逐点执行锚点、Native 字体缓存和显隐检查。旧公开方法保留原参数与直接调用语义。
-local function PlacePreparedUnitDot(self, dot, x, y, size, alpha, pairKey, r, g, b, hostTransform)
+local function EnsureDotAnchor(dot,parent,x,y,owner)
+    if type(S.UI.EnsureAnchor)=="function" then return S.UI:EnsureAnchor(dot.root,parent,x,y,owner) end
+    local changed=S.UI:SetAnchor(dot.root,parent,x,y,owner)
+    return changed,changed
+end
+
+-- 每条线或每个圆的首点始终锚在宿主上。其它点的相对位置由当帧已取整的投影决定。
+local function AnchorVisualDot(dot,state,host,x,y,firstDot,owner)
+    local parent,ax,ay=host,x,y
+    if firstDot and not state.hostAnchorOnly then
+        parent=firstDot.root
+        ax,ay=x-firstDot.renderState.x,y-firstDot.renderState.y
+    end
+    if state.x==ax and state.y==ay and state.anchorParent==parent then return true,false end
+    local accepted,changed=EnsureDotAnchor(dot,parent,ax,ay,owner)
+    if accepted~=true and parent~=host then
+        parent,ax,ay=host,x,y
+        accepted,changed=EnsureDotAnchor(dot,parent,ax,ay,owner)
+        if accepted==true then state.hostAnchorOnly=true end
+    end
+    if accepted~=true then state.anchorParent=nil;return false,false end
+    state.x,state.y,state.anchorParent=ax,ay,parent
+    return true,changed
+end
+
+local function PlacePreparedUnitDot(self, dot, px, py, size, alpha, pairKey, r, g, b, firstDot)
     -- LABEL 点的颜色/大小通过标签样式设置，不使用 drawable；原因见 EnsureUnitPairPool。
     if type(dot)~="table" or dot.root==nil then return 0,0,0 end
     -- 点大小设置范围为 2..10，但字形需按 rp_ui 参考保持 >=15px 可读；不能将设置值直接钳制为
@@ -467,21 +604,13 @@ local function PlacePreparedUnitDot(self, dot, x, y, size, alpha, pairKey, r, g,
     local state=type(dot.renderState)=="table" and dot.renderState or {}; dot.renderState=state
     -- 单位线点是 1x1 LABEL 锚点，字形大小由 TextStyle 决定；rp_ui 直接锚在投影单位点。不能减去半字体大小，否则每个点会向左上偏约 8..41px 而错过头顶中心；
     -- 原始投影坐标保持权威，字体只改变墨迹大小。
-    local localX, localY = HostLocalPoint(hostTransform, x, y)
-    local px=math.floor(localX+0.5)
-    local py=math.floor(localY+0.5)
     local anchorWrites,styleWrites,visibilityWrites=0,0,0
     -- RSUI setter 的 false 同时表示拒绝和无变化；
     -- CreateLabel 经 PrimeNativeState 预设 row.fontSize=15，因此 SetFontSize(15) 可合法返回无操作 false。
     -- 不能在显示前据此退出而使所有点永久隐藏在 (0,0)；样式写入按成功参考尽力执行，不妨碍点显现。
-    if state.x~=px or state.y~=py then
-        -- EnsureAnchor 接受后才更新缓存；失败隐藏并留待下一帧重试，否则同坐标会永久卡在旧位置。
-        local accepted,changed
-        if type(S.UI.EnsureAnchor)=="function" then accepted,changed=S.UI:EnsureAnchor(dot.root,self.unitHost,px,py,self.owner)
-        else accepted=S.UI:SetAnchor(dot.root,self.unitHost,px,py,self.owner);changed=accepted end
-        if accepted~=true then self:SetUnitDotVisible(dot,false);return 0,0,0,false end
-        state.x,state.y=px,py;anchorWrites=changed==true and 1 or 0
-    end
+    local accepted,changed=AnchorVisualDot(dot,state,self.unitHost,px,py,firstDot,self.owner)
+    if not accepted then self:SetUnitDotVisible(dot,false);return 0,0,0,false end
+    anchorWrites=changed==true and 1 or 0
     local nativeFontMatches = NativeFontCacheMatches(dot.root, size)
     if state.size~=size or nativeFontMatches == false then
         -- 本地 renderState 与 RSUI NativeStateCache 必须同时命中才允许跳过。Theme/外部 UI
@@ -493,50 +622,45 @@ local function PlacePreparedUnitDot(self, dot, x, y, size, alpha, pairKey, r, g,
         S.UI:SetColor(dot.root,cr,cg,cb,alpha,self.owner)
         state.r,state.g,state.b,state.a=cr,cg,cb,alpha; styleWrites=styleWrites+1
     end
-    if self:SetUnitDotVisible(dot,true) then visibilityWrites=1 end
+    if state.visible~=true and self:SetUnitDotVisible(dot,true) then visibilityWrites=1 end
     return anchorWrites,styleWrites,visibilityWrites,state.visible==true
 end
 
 function P:PlaceUnitDot(dot, x, y, size, opacity, pairKey, r, g, b, hostTransform)
     if type(dot)~="table" or dot.root==nil then return 0,0,0 end
-    return PlacePreparedUnitDot(self,dot,x,y,ResolveVisualPointFontSize(size),
-        math.max(0.1,math.min(1,tonumber(opacity) or 0.78)),pairKey,r,g,b,hostTransform)
+    local lx,ly=HostLocalPoint(hostTransform,x,y)
+    return PlacePreparedUnitDot(self,dot,math.floor(lx+0.5),math.floor(ly+0.5),ResolveVisualPointFontSize(size),
+        math.max(0.1,math.min(1,tonumber(opacity) or 0.78)),pairKey,r,g,b)
 end
 
-local function PlacePreparedRangeDot(self, dot, x, y, size, alpha, kind, pairKey, r, g, b, hostTransform)
+local function PlacePreparedRangeDot(self, dot, localX, localY, size, alpha, host, r, g, b, firstDot)
     if type(dot)~="table" or dot.root==nil then return false end
-    local localX, localY = HostLocalPoint(hostTransform, x, y)
     local px,py=math.floor(localX+0.5),math.floor(localY+0.5)
     local cr,cg,cb=r or 0.20,g or 0.82,b or 1.00
     local state=type(dot.renderState)=="table" and dot.renderState or {};dot.renderState=state
-    local host=kind=="unit" and self.unitHost or self.rangeHost
 
     -- RangeAssist 提升镜头跟随节奏后，不能继续每帧对
     -- 每个点无条件 SetAnchor/SetFontSize/SetColor/Show。位置、样式、可见性分别做 diff；Anchor
     -- 只有 RSUI 确认 accepted 后才提交缓存，失败保留旧 cache 以便下一帧重试。用户半径/颜色等
     -- 配置仍由 Feature Authority 提供；这里只减少重复 Native UI 写，不缓存世界或屏幕事实。
-    if state.x~=px or state.y~=py then
-        local accepted,changed
-        if type(S.UI.EnsureAnchor)=="function" then accepted,changed=S.UI:EnsureAnchor(dot.root,host,px,py,self.owner)
-        else accepted=S.UI:SetAnchor(dot.root,host,px,py,self.owner);changed=accepted end
-        if accepted~=true then self:SetDotVisible(dot,false);return false end
-        state.x,state.y=px,py
-    end
+    if not AnchorVisualDot(dot,state,host,px,py,firstDot,self.owner) then self:SetDotVisible(dot,false);return false end
     local nativeFontMatches = NativeFontCacheMatches(dot.root, size)
     if state.size~=size or nativeFontMatches == false then S.UI:SetFontSize(dot.root,size,self.owner);state.size=size end
     if state.r~=cr or state.g~=cg or state.b~=cb or state.a~=alpha then
         S.UI:SetColor(dot.root,cr,cg,cb,alpha,self.owner)
         state.r,state.g,state.b,state.a=cr,cg,cb,alpha
     end
-    self:SetDotVisible(dot,true)
+    if state.visible~=true then self:SetDotVisible(dot,true) end
     -- Show 被拒绝时不能把请求点计为已接受的可见点。
     return state.visible==true
 end
 
 function P:PlaceDot(dot, x, y, size, opacity, kind, pairKey, r, g, b, hostTransform)
     if type(dot)~="table" or dot.root==nil then return false end
-    return PlacePreparedRangeDot(self,dot,x,y,ResolveVisualPointFontSize(size),
-        math.max(0.1,math.min(1,tonumber(opacity) or 0.68)),kind,pairKey,r,g,b,hostTransform)
+    local localX,localY=HostLocalPoint(hostTransform,x,y)
+    local host=kind=="unit" and self.unitHost or self.rangeHost
+    return PlacePreparedRangeDot(self,dot,localX,localY,ResolveVisualPointFontSize(size),
+        math.max(0.1,math.min(1,tonumber(opacity) or 0.68)),host,r,g,b)
 end
 
 -- ScreenProjectionV3 已返回 OverlayWindow 子锚点使用的左上 UIParent 屏幕坐标；addonScale 是布局大小偏好，不能作世界/屏幕转换。
@@ -547,13 +671,18 @@ function P:RenderUnit()
     -- 先清本帧telemetry再处理空集/关闭，否则上次“176点”在目标消失后仍被报告为可见。
     -- 无跨帧单位缓存；仅有界Native池复用，禁用时隐藏且Feature释放自己的刷新任务。
     self.lastUnitSampling={inputEdges=0,visibleEdges=0,visibleDots=0,uniquePositions=0,requestedDots=0,clippedEdges=0,outsideEdges=0,invalidEdges=0}
-    if self.unitHeld ~= true then self.unitRenderPlanCache=nil;self:HideUnitPools();S.UI:SetVisible(self.unitHost,false,self.owner);return true end
+    if self.unitHeld ~= true then
+        self.unitRenderPlanCache=nil
+        self.lastUnitSampling.visibilityWrites=self:HideUnitPools()
+        self:HideUnitHost()
+        return true
+    end
     local projection=(type(UnitFeature.GetRenderProjection)=="function" and UnitFeature:GetRenderProjection()
         or UnitFeature:GetProjection()) or {}; local rows=type(projection.rows)=="table" and projection.rows or {}
     if #rows==0 then
         self.unitRenderPlanCache=nil
-        self:HideUnitPools()
-        S.UI:SetVisible(self.unitHost,false,self.owner)
+        self.lastUnitSampling.visibilityWrites=self:HideUnitPools()
+        self:HideUnitHost()
         return true
     end
     local pairSizes = type(projection.pairSizes) == "table" and projection.pairSizes or {}
@@ -561,7 +690,22 @@ function P:RenderUnit()
     if type(S.FrameBudget)=="table" and type(S.FrameBudget.current)=="table" then pressure=tostring(S.FrameBudget.current.pressure or "Normal") end
     local viewportW,viewportH=self:ReadUnitViewport()
     local plans,budget,sampleStats=self:GetUnitRenderPlan(rows,projection,viewportW,viewportH,pressure)
+    if #plans>0 and not self.unitHost then
+        local host,err=self:EnsureHost("unit")
+        if not host then return false,err end
+    end
     local hostTransform=self:ResolveHostTransform(self.unitHost)
+    local ox,oy=hostTransform.originX,hostTransform.originY
+    local batch
+    if Batch and #plans>0 then
+        batch=Batch:Open(self,"unitBatch",self.unitHost,viewportW,viewportH,ox,oy,self.lastUiEnvironmentRevision,#plans)
+        if batch==false then self:HideUnitHost();return false,"unit line hide pending" end
+        if batch and batch.usedLabels then
+            self:HideUnitPools()
+            if self.unitHidePending then self:HideUnitHost();return false,"unit label hide pending" end
+            batch.usedLabels=nil
+        end
+    end
     local active={}
     local visibleDots,requestedDots,placementFailures=0,0,0
     local anchorWrites,styleWrites,visibilityWrites,poolGrowth=0,0,0,0
@@ -582,21 +726,48 @@ function P:RenderUnit()
         local cr,cg,cb=UnitLineColor(projection,row.pairKey)
         -- 逐帧扩池预算在剩余连线对间分配，不能让首池耗尽；四对连线时先到先得会让 2..4 池饥饿多帧，Critical 压力下可达十帧而只见一条线。
         local growthShare=math.max(8,math.floor(growthRemaining/math.max(1,remainingPlans)))
-        local pool,err,created=self:EnsureUnitPairPool(key,requested,math.min(growthRemaining,growthShare)); if pool==nil then return false,err end
+        local pool,err,created
+        if not batch then pool,err,created=self:EnsureUnitPairPool(key,requested,math.min(growthRemaining,growthShare)) end
+        if not batch and pool==nil then
+            self.lastUnitSampling.visibilityWrites=self:HideUnitPools()
+            self:HideUnitHost()
+            return false,err
+        end
         created=math.max(0,tonumber(created) or 0); growthRemaining=math.max(0,growthRemaining-created); poolGrowth=poolGrowth+created
         remainingPlans=math.max(0,remainingPlans-1)
-        local count=math.min(requested,#pool)
-        active[key]=true
+        local count=batch and requested or math.min(requested,#pool)
+        if pool then
+            active[key]=count
+            pool.activeCount=math.max(pool.activeCount or #pool,count)
+        end
         local preparedFontSize=ResolveVisualPointFontSize(size)
         local preparedAlpha=math.max(0.1,math.min(1,tonumber(projection.opacity) or 0.78))
+        local slot
+        if batch then
+            slot=Batch:Group(batch,planIndex,preparedFontSize)
+            if not slot then return self:RenderUnit() end
+        end
+        local firstDot
+        local dx,dy,steps=plan.x2-plan.x1,plan.y2-plan.y1,math.max(1,count-1)
         for i=1,count do
-            local t=(i-1)/math.max(1,count-1)
-            local px=math.floor((plan.x1+(plan.x2-plan.x1)*t)+0.5)
-            local py=math.floor((plan.y1+(plan.y2-plan.y1)*t)+0.5)
-            local aw,sw,vw,placed=PlacePreparedUnitDot(self,pool[i],px,py,preparedFontSize,preparedAlpha,key,cr,cg,cb,hostTransform)
-            anchorWrites=anchorWrites+(tonumber(aw) or 0); styleWrites=styleWrites+(tonumber(sw) or 0); visibilityWrites=visibilityWrites+(tonumber(vw) or 0)
+            local t=(i-1)/steps
+            local px=math.floor((plan.x1+dx*t)+0.5)
+            local py=math.floor((plan.y1+dy*t)+0.5)
+            local lx,ly=px,py
+            if ox~=0 or oy~=0 then lx,ly=math.floor(px-ox+0.5),math.floor(py-oy+0.5) end
+            local placed=true
+            if slot then
+                Batch:Point(slot,lx,ly,batch)
+            else
+                local aw,sw,vw
+                aw,sw,vw,placed=PlacePreparedUnitDot(self,pool[i],lx,ly,preparedFontSize,preparedAlpha,key,cr,cg,cb,firstDot)
+                anchorWrites=anchorWrites+aw; styleWrites=styleWrites+sw; visibilityWrites=visibilityWrites+vw
+            end
             -- 计数Native确认的可显示点而不是池容量；失败点不冒充“可见”。
             if placed==true then
+                if i==1 and pool then
+                    if Batch then firstDot=Batch:FollowRoot(pool,self.unitHost) else firstDot=pool[1] end
+                end
                 visibleDots=visibleDots+1
                 local uk
                 if numericUnique and px>=0 and py>=0 and px<=32768 and py<=32768 then uk=py*32769+px
@@ -604,14 +775,20 @@ function P:RenderUnit()
                 if uniqueSeen[uk]~=true then uniqueSeen[uk]=true;uniquePositions=uniquePositions+1 end
             else placementFailures=placementFailures+1 end
         end
-        for i=count+1,#pool do if self:SetUnitDotVisible(pool[i],false) then visibilityWrites=visibilityWrites+1 end end
+        if slot and not Batch:Submit(batch,slot,cr,cg,cb,preparedAlpha) then return self:RenderUnit() end
     end
-    for key,pool in pairs(self.unitPools) do
-        if active[key]~=true then for _,dot in ipairs(pool) do if self:SetUnitDotVisible(dot,false) then visibilityWrites=visibilityWrites+1 end end end
-    end
+    visibilityWrites=visibilityWrites+self:HideUnitPools(active)
     -- 参考模型：有连线时显示宿主窗口，并在 Suite 表面中抬升（rp_ui.lua UpdateLinesView host Show/Raise）。
-    S.UI:SetVisible(self.unitHost,#plans>0,self.owner)
-    self.lastUnitSampling={budget=budget,pressure=pressure,visibleEdges=#plans,requestedDots=requestedDots,
+    if #plans>0 and not self.unitHidePending then
+        self.unitHostHidePending=false
+        if batch then
+            if S.UI:EnsureVisible(self.unitHost,true,self.owner)~=true then visibleDots,uniquePositions=0,0 end
+        else S.UI:SetVisible(self.unitHost,true,self.owner) end
+    else
+        self:HideUnitHost()
+        visibleDots,uniquePositions=0,0
+    end
+    self.lastUnitSampling={backend=batch and "line" or "label",budget=budget,pressure=pressure,visibleEdges=#plans,requestedDots=requestedDots,
         inputEdges=sampleStats.inputEdges,clippedEdges=sampleStats.clippedEdges,outsideEdges=sampleStats.outsideEdges,
         invalidEdges=sampleStats.invalidEdges,shortEdges=sampleStats.shortEdges,viewportKnown=sampleStats.viewportKnown,
         viewportWidth=viewportW,viewportHeight=viewportH,viewportSource=sampleStats.viewportKnown and "ui_parent_screen" or "unknown",
@@ -623,6 +800,49 @@ function P:RenderUnit()
     return true
 end
 
+local function RangeRenderPointCount(row)
+    if type(row)~="table" then return 0 end
+    if type(row.pointXY)=="table" and type(row.pointCount)=="number" then return row.pointCount end
+    return type(row.points)=="table" and #row.points or 0
+end
+
+-- 先筛出当前视口中的弧段，再为其分配控件。只剔除屏外点，不夹紧坐标或降低点密度。
+local function VisibleRangePoints(row, count, sample, xy, used)
+    local packed = type(row.pointXY)=="table" and type(row.pointCount)=="number" and row.pointXY
+    local start = used
+    local direct = packed
+    for i=1,count do
+        local x,y
+        if packed then
+            x,y=packed[2*i-1],packed[2*i]
+        else
+            local point=row.points[i]
+            x,y=point.x,point.y
+        end
+        local nx,ny=FinitePointNumber(x),FinitePointNumber(y)
+        local visible=true
+        if nx==nil or ny==nil then
+            sample.invalidPoints=sample.invalidPoints+1
+            visible=false
+        elseif sample.viewportKnown and (nx<0 or ny<0 or nx>sample.viewportWidth or ny>sample.viewportHeight) then
+            sample.offscreenPoints=sample.offscreenPoints+1
+            visible=false
+        end
+        -- 完整可见的数值圆可直接画本次快照。遇到裁剪或兼容字符串时才整理坐标。
+        if direct and (not visible or nx~=x or ny~=y) then
+            for j=1,2*(i-1) do xy[start+j]=packed[j] end
+            used=start+2*(i-1)
+            direct=false
+        end
+        if not direct and visible then
+            xy[used+1],xy[used+2]=nx,ny
+            used=used+2
+        end
+    end
+    if direct then return packed,0,count,used end
+    return xy,start,(used-start)/2,used
+end
+
 function P:RenderRange()
     -- 每帧先清证据。空集/异常不能沿用上一帧“可见点”；
     -- 记录的是本次 Native 已接受的放置数，不是屏幕截图验证，更不是池容量。
@@ -632,74 +852,107 @@ function P:RenderRange()
     self.lastRangeSampling = sample
     self:SyncUiEnvironmentRevision()
     if self.rangeHeld ~= true then
-        self:HideRangePools(); S.UI:SetVisible(self.rangeHost,false,self.owner); sample.status="no_consumer"; return true
+        self.rangePointBuffer=nil
+        self:HideRangePools(); self:HideRangeHost(); sample.status="no_consumer"; return true
     end
     -- 范围绘制只消费独立坐标/样式快照，完整页面投影
     -- 保留给设置与诊断；不用Authority裸引用，旧宿主兼容仍可回退原GetProjection。
-    local projection=(type(RangeFeature.GetRenderProjection)=="function" and RangeFeature:GetRenderProjection()
+    local projection=(type(RangeFeature.GetRenderProjection)=="function" and RangeFeature:GetRenderProjection("packed")
         or RangeFeature:GetProjection()) or {}; local rows=type(projection.rows)=="table" and projection.rows or {}
     sample.totalCircles, sample.enabledCircles = tonumber(projection.circleCount) or 0, tonumber(projection.enabledCircleCount) or 0
     sample.status = tostring(projection.status or "ready")
-    if #rows<1 then self:HideRangePools(); S.UI:SetVisible(self.rangeHost,false,self.owner); return true end
+    if #rows<1 then self:HideRangePools(); self:HideRangeHost(); return true end
     local viewportW,viewportH=FinitePointNumber(projection.viewportWidth),FinitePointNumber(projection.viewportHeight)
     if viewportW==nil or viewportH==nil or viewportW<=1 or viewportH<=1 then viewportW,viewportH=self:ReadUnitViewport() end
     sample.viewportKnown=viewportW~=nil and viewportH~=nil
     sample.viewportWidth,sample.viewportHeight=viewportW,viewportH
-    local active, renderedCircles, totalDots = {}, 0, 0
-    local hostTransform=self:ResolveHostTransform(self.rangeHost)
-    local firstPoint = "?"
-    for _, row in ipairs(rows) do
-        local points=type(row)=="table" and type(row.points)=="table" and row.points or {}
-        if #points>=3 then
-            local circleKey=tostring(row.circleKey or row.key or ("range_" .. tostring(renderedCircles + 1)))
-            local count=math.min(RANGE_DENSITY_HARD_MAX,#points)
-            sample.requestedPoints = sample.requestedPoints + count
-            local pool, err = self:EnsureRangePool(circleKey, count)
-            if pool == nil then
-                self:HideRangePools(); S.UI:SetVisible(self.rangeHost,false,self.owner)
-                sample.status, sample.lastError = "unavailable", tostring(err or "range_pool_unavailable")
-                return false, err
+    local active, plans = {}, {}
+    -- 坐标工作区只读本次写入的前缀；同步重入的绘制另取一份，不会覆盖正在提交的弧段。
+    local xy, used = self.rangePointBuffer or {}, 0
+    self.rangePointBuffer = nil
+    for index, row in ipairs(rows) do
+        local count=math.min(RANGE_DENSITY_HARD_MAX,RangeRenderPointCount(row))
+        if count>0 then
+            sample.requestedPoints=sample.requestedPoints+count
+            local coordinates,start,visible
+            coordinates,start,visible,used=VisibleRangePoints(row,count,sample,xy,used)
+            if visible>0 then
+                local key=tostring(row.circleKey or row.key or ("range_"..tostring(index))):gsub("[^%w_]","_")
+                plans[#plans+1]={row=row,key=key,start=start,count=visible,coordinates=coordinates}
+                active[key]=math.max(active[key] or 0,visible)
             end
-            active[circleKey:gsub("[^%w_]", "_")] = true
-            local color = type(row.color)=="table" and row.color or nil
-            local rr,rg,rb = color and (tonumber(color[1]) or 0.20) or 0.20, color and (tonumber(color[2]) or 0.82) or 0.82, color and (tonumber(color[3]) or 1.00) or 1.00
-            local acceptedCount = 0
-            local preparedFontSize=ResolveVisualPointFontSize(row.pointSize or projection.pointSize)
-            local preparedAlpha=math.max(0.1,math.min(1,tonumber(row.opacity or projection.opacity) or 0.68))
-            for i=1,count do
-                local px,py=FinitePointNumber(points[i].x),FinitePointNumber(points[i].y)
-                -- R22 大圈比近镜头距离更大时，
-                -- 部分点会跨过镜头平面，附近点虽在前方却会得到7425等屏外坐标。只显示本帧
-                -- 可见范围弧段，不把屏外坐标写入Native、不夹到屏幕边缘、不改世界半径。
-                if px==nil or py==nil then
-                    self:SetDotVisible(pool[i],false);sample.invalidPoints=sample.invalidPoints+1
-                elseif sample.viewportKnown and (px<0 or py<0 or px>viewportW or py>viewportH) then
-                    self:SetDotVisible(pool[i],false);sample.offscreenPoints=sample.offscreenPoints+1
-                elseif PlacePreparedRangeDot(self,pool[i],px,py,preparedFontSize,preparedAlpha,"range",nil,rr,rg,rb,hostTransform)==true then
-                    acceptedCount = acceptedCount + 1
-                    if firstPoint == "?" then firstPoint = tostring(math.floor(tonumber(points[i].x) or 0)) .. "," .. tostring(math.floor(tonumber(points[i].y) or 0)) end
-                else sample.placementFailures = sample.placementFailures + 1 end
-            end
-            for i=count+1,#pool do self:SetDotVisible(pool[i],false) end
-            if acceptedCount > 0 then renderedCircles = renderedCircles + 1 end
-            totalDots = totalDots + acceptedCount
         end
     end
+    -- 同一批先回收退场与减密的点，再为新增/增密的圆分配，满预算时也不必等下一帧。
     self:HideRangePools(active)
+    local renderedCircles, totalDots = 0, 0
+    local hostTransform,originX,originY
+    local firstPoint = "?"
+    if #plans>0 then
+        local host,err=self:EnsureHost("range")
+        if not host then self.rangePointBuffer=xy;return false,err end
+        hostTransform=self:ResolveHostTransform(host)
+        originX,originY=hostTransform.originX,hostTransform.originY
+    end
+    -- Line 接受数据仍可能不出图；使用实机可见的点标签，所有圆共用有界点池。
+    sample.backend="label"
+    for _,plan in ipairs(plans) do
+        local row,count,coordinates=plan.row,plan.count,plan.coordinates
+        local pool,err=self:EnsureRangePool(plan.key,count)
+        if pool == nil then
+            self:HideRangePools(); self:HideRangeHost()
+            self.rangePointBuffer=xy
+            sample.status, sample.lastError = "unavailable", tostring(err or "range_pool_unavailable")
+            return false, err
+        end
+        local color = type(row.color)=="table" and row.color or nil
+        local rr,rg,rb = color and (tonumber(color[1]) or 0.20) or 0.20, color and (tonumber(color[2]) or 0.82) or 0.82, color and (tonumber(color[3]) or 1.00) or 1.00
+        local acceptedCount = 0
+        local preparedFontSize=ResolveVisualPointFontSize(row.pointSize or projection.pointSize)
+        local preparedAlpha=math.max(0.1,math.min(1,tonumber(row.opacity or projection.opacity) or 0.68))
+        local firstDot
+        for i=1,count do
+            local j=plan.start+2*i
+            local px,py=coordinates[j-1],coordinates[j]
+            if PlacePreparedRangeDot(self,pool[i],px-originX,py-originY,preparedFontSize,preparedAlpha,self.rangeHost,rr,rg,rb,firstDot) then
+                if i==1 then
+                    if Batch then firstDot=Batch:FollowRoot(pool,self.rangeHost) else firstDot=pool[1] end
+                end
+                acceptedCount = acceptedCount + 1
+                if firstPoint == "?" then firstPoint = tostring(math.floor(px)) .. "," .. tostring(math.floor(py)) end
+            else sample.placementFailures = sample.placementFailures + 1 end
+        end
+        for i=count+1,#pool do self:SetDotVisible(pool[i],false) end
+        if acceptedCount > 0 then renderedCircles = renderedCircles + 1 end
+        totalDots = totalDots + acceptedCount
+    end
+    self.rangePointBuffer = xy
+    local retiredHidePending = next(self.rangePendingHides) ~= nil
+    local hostWanted = renderedCircles>0 and not retiredHidePending
     local hostAccepted = true
-    if type(S.UI.EnsureVisible)=="function" then hostAccepted=S.UI:EnsureVisible(self.rangeHost,renderedCircles>0,self.owner)
-    else S.UI:SetVisible(self.rangeHost,renderedCircles>0,self.owner) end
+    if not hostWanted then
+        hostAccepted=self:HideRangeHost()
+    else
+        self.rangeHostHidePending=false
+        if type(S.UI.EnsureVisible)=="function" then hostAccepted=S.UI:EnsureVisible(self.rangeHost,true,self.owner)
+        else S.UI:SetVisible(self.rangeHost,true,self.owner) end
+    end
     local hostVisible, hostKnown = nil, false
     if type(S.UI.NativeVisibleReadback) == "function" then hostVisible, hostKnown = S.UI:NativeVisibleReadback(self.rangeHost) end
-    if hostAccepted ~= true or (hostKnown == true and hostVisible ~= true) then
+    if not hostWanted or hostAccepted ~= true or (hostKnown == true and hostVisible ~= true) then
         totalDots, renderedCircles = 0, 0
-        if sample.requestedPoints > 0 then sample.lastError="range_host_not_visible" end
+        if retiredHidePending then sample.lastError="range_retired_hide_pending"
+        elseif hostWanted or hostAccepted~=true then sample.lastError="range_host_not_visible" end
     end
     sample.points, sample.circles, sample.first = totalDots, renderedCircles, firstPoint
     sample.coordinateSpace = "ui_parent_screen_to_host_local"
-    sample.hostOriginX, sample.hostOriginY = tonumber(hostTransform.originX) or 0, tonumber(hostTransform.originY) or 0
-    sample.hostTransformSource = tostring(hostTransform.source or "identity")
-    sample.logicalWidth, sample.logicalHeight, sample.uiScale = tonumber(hostTransform.logicalWidth), tonumber(hostTransform.logicalHeight), tonumber(hostTransform.uiScale) or 1
+    if hostTransform then
+        sample.hostOriginX,sample.hostOriginY=originX,originY
+        sample.hostTransformSource=hostTransform.source
+        sample.logicalWidth,sample.logicalHeight,sample.uiScale=hostTransform.logicalWidth,hostTransform.logicalHeight,hostTransform.uiScale
+    else
+        sample.hostTransformSource="not_sampled"
+    end
     sample.hostVisible = hostKnown == true and tostring(hostVisible == true) or "未知"
     if sample.placementFailures > 0 or sample.invalidPoints > 0 or sample.lastError ~= nil then sample.status = "partial" end
     return true
@@ -709,10 +962,14 @@ function P:ReconcileOne(feature,id,token,heldField,kind)
     local enabled=S.FeatureRuntime:IsEnabled(id)==true
     if not enabled then
         if kind=="unit" then
-            self:HideUnitPools();S.UI:SetVisible(self.unitHost,false,self.owner)
+            self:HideUnitPools();self:HideUnitHost()
             -- 禁用路径不再报告上一次已显示采样，不创建/销毁range的资源。
             self.lastUnitSampling={inputEdges=0,visibleEdges=0,visibleDots=0,uniquePositions=0,requestedDots=0}
-        else self:HideRangePools(); S.UI:SetVisible(self.rangeHost,false,self.owner); self.lastRangeSampling={points=0,circles=0,totalCircles=0,enabledCircles=0} end
+        else
+            self:HideRangePools(); self:HideRangeHost()
+            self.rangePointBuffer=nil
+            self.lastRangeSampling={points=0,circles=0,totalCircles=0,enabledCircles=0}
+        end
         if self[heldField]==true then
             -- Disable 已清 Demand，确认 token 不在即可清本地标记；仍持有时须释放并检查结果。
             -- 旧实现无 HasConsumer 时保留保守释放路径。
@@ -775,6 +1032,12 @@ function P:ConvergeTick()
     if facing and type(facing.ConvergeTick)=="function" then facing:ConvergeTick() end
     local unitEnabled=S.FeatureRuntime:IsEnabled("combat_unit_lines")==true
     local rangeEnabled=S.FeatureRuntime:IsEnabled("combat_range_assist")==true
+    if not unitEnabled and (self.unitHostHidePending or self.unitHidePending) then
+        self:HideUnitPools(); self:HideUnitHost()
+    end
+    if not rangeEnabled and (self.rangeHostHidePending or next(self.rangePendingHides) ~= nil) then
+        self:HideRangePools(); self:HideRangeHost()
+    end
     local unitHealthy=self.unitHeld==true and (type(UnitFeature.HasConsumer)~="function" or UnitFeature:HasConsumer(self.unitToken)==true)
     local rangeHealthy=self.rangeHeld==true and (type(RangeFeature.HasConsumer)~="function" or RangeFeature:HasConsumer(self.rangeToken)==true)
     if (unitEnabled==false or unitHealthy==true) and (rangeEnabled==false or rangeHealthy==true) then return end
@@ -787,11 +1050,14 @@ function P:Describe()
     return {
         version=self.version,adaptiveUnitLineSampling=tonumber(self.AdaptiveUnitLineSamplingContractVersion) or 0,unitLinePressureBudget=tonumber(self.UnitLinePressureBudgetContractVersion) or 0,unitLineDiffRender=tonumber(self.UnitLineDiffRenderContractVersion) or 0,unitLineProgressivePool=tonumber(self.UnitLineProgressivePoolContractVersion) or 0,
         unitHeld=self.unitHeld==true,rangeHeld=self.rangeHeld==true,
+        unitBackend=sample.backend,unitBatchWidgets=self.unitBatch and #self.unitBatch.slots or 0,
+        unitBatchFallback=self.unitBatch and self.unitBatch.failure,unitBatchUploads=self.unitBatch and self.unitBatch.uploads,
+        rangeBackend=rangeSample.backend,
         unitPlanBuilds=tonumber(self.unitPlanBuilds) or 0,unitPlanReuses=tonumber(self.unitPlanReuses) or 0,
         unitDensityPatch="dynamic-hud-1",unitExtraBudgetFactor=UNIT_LINE_EXTRA_BUDGET_FACTOR,
         unitDots=(function() local n=0; for _,pool in pairs(self.unitPools) do n=n+#pool end; return n end)(),
         unitVisibleDots=tonumber(sample.visibleDots) or 0,unitRequestedDots=tonumber(sample.requestedDots) or 0,unitVisibleEdges=tonumber(sample.visibleEdges) or 0,unitClippedEdges=tonumber(sample.clippedEdges) or 0,unitBudget=tonumber(sample.budget) or 0,unitPressure=tostring(sample.pressure or "Normal"),unitPoolGrowth=tonumber(sample.poolGrowth) or 0,unitAnchorWrites=tonumber(sample.anchorWrites) or 0,unitStyleWrites=tonumber(sample.styleWrites) or 0,unitVisibilityWrites=tonumber(sample.visibilityWrites) or 0,
-        rangeDots=RangePoolDotCount(self.rangePools),rangeCircles=tonumber(rangeSample.circles) or 0,rangeEnabledCircles=tonumber(rangeSample.enabledCircles) or 0,rangeConfiguredCircles=tonumber(rangeSample.totalCircles) or 0,
+        rangeDots=#self.rangeDots,rangeCircles=tonumber(rangeSample.circles) or 0,rangeEnabledCircles=tonumber(rangeSample.enabledCircles) or 0,rangeConfiguredCircles=tonumber(rangeSample.totalCircles) or 0,
         lastLifecycle=self.lastLifecycle,reconcileRuns=tonumber(self.reconcileRuns) or 0,watchdogTicks=tonumber(self.watchdogTicks) or 0,
         uiEnvironmentRevision=tonumber(self.lastUiEnvironmentRevision) or 0,styleRecoveryCount=tonumber(self.styleRecoveryCount) or 0,lastStyleRecovery=self.lastStyleRecovery,
         manualPointTypographyContract=tonumber(self.ManualPointTypographyContractVersion) or 0,uiEnvironmentStyleRecoveryContract=tonumber(self.UiEnvironmentStyleRecoveryContractVersion) or 0,
@@ -827,7 +1093,7 @@ if S.ModuleDiagnosticsHub ~= nil and type(S.ModuleDiagnosticsHub.RegisterProvide
     S.ModuleDiagnosticsHub:RegisterProvider(RangeFeature.Id, "range_render", function()
         local copy = S.FeatureSliceFactory.Copy
         return { patch="range-continuity-1", held=P.rangeHeld==true,
-            poolDots=RangePoolDotCount(P.rangePools), sampling=copy(P.lastRangeSampling or {}),
+            poolDots=#P.rangeDots, sampling=copy(P.lastRangeSampling or {}),
             acquireAttempts=tonumber(P.acquireAttempts and P.acquireAttempts.range) or 0,
             acquireError=copy(P.lastAcquireError and P.lastAcquireError.range or {}),
             uiEnvironmentRevision=tonumber(P.lastUiEnvironmentRevision) or 0 }

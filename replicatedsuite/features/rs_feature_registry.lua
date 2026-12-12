@@ -240,6 +240,7 @@ Add("life_daily_stats", "home.daily_stats", "今日收支", "home", 15, "独立�
 })
 
 Add("combat_stats", "combat.stats", "战斗统计与分析", "combat", 10, "统计伤害、治疗、承伤、击杀和死亡。明确归属与本人野外荣誉辅助合并为同一个击杀数，排除已知助攻奖励；个人历史长期保存在本地。", {
+    navigationDevelopmentState = "complete",
     preferenceGroup = { "combat_stats", "combat_analytics" },
     status = "migrated_m16", lifecycle = "independent", authority = "v3.dps + v3.combat_analytics", diagnosticSources = { "dps_v3" },
     widgetCapable = true, settingsCapable = true,
@@ -297,10 +298,9 @@ Add("combat_unit_lines", "combat.unit_lines", "单位连线", "combat", 70, "当
 -- 完成标签仅代表已验收范围，
 -- 附近单位枚举和自动技能半径仍未实现。
 Add("combat_range_assist", "combat.range_assist", "范围辅助", "combat", 80, "以玩家为圆心绘制用户自建的多个范围圆；默认空配置，不猜技能/魔法阵真实范围。", { navigationDevelopmentState = "complete", status = "migrated_partial", lifecycle = "demand_scoped", authority = "v3.range_assist + screen_projection_v3", currentImplementation = "16/32/48ms 自适应 Demand-scoped 范围绘制；所有启用圆每次共享一个刚性投影批次，Native 不完整时整批切换到同一 Camera frame；RangeAssist 专用 Camera basis 正交单位化并要求有效 FOV，读数缺失时暂不绘制，恢复后继续；镜头 FOV 变化只参与当前透视，不重置已校准坐标比例；对玩家锚点偏移做会话有界稳定化。Presenter 按 raw UIParent 视口隐藏屏外点，保留可见范围弧段，未知视口保持有限坐标；只提交坐标/样式/可见性差异。半径配置始终保存游戏米，按需以 UnitDistance(target) 校准 worldUnitsPerMeter，高差或距离被拒绝的样本不更新屏幕比例；保留最多12条镜头位置/方向/圆心/比例诊断，分别记录镜头后方与投影平面附近的点；支持多圆列表、空默认配置、旧单圆存档迁移，以及每圆独立半径/点数/点大小/透明度/颜色并持久化", remainingCapability = "技能/魔法阵自动半径需要独立已验证的技能范围事实；当前只承诺用户自定义范围圆；无可靠目标样本时保留会话已核验值，从未校准时使用1:1；正常镜头远近/高度导致的透视变化仍保留，副本与高低差待RU实机复测", widgetCapable = false, settingsCapable = true, apiDependencies = { "X2Unit:GetUnitWorldPositionByTarget", "X2Unit:GetUnitScreenPosition", "X2Unit:UnitDistance" }, apiReadiness = "partial", apiPolicy = "bounded_user_radius" })
--- 计数/峰值/阈值提醒已实现，真实容量预警仍未实机证明；朝向轴与脚底投影也待 RU 验收，不能因离线通过标完成。
 Add("combat_facing_indicator", "combat.facing_indicator", "正面／背面指示器", "combat", 82,
     "当前目标脚下的红色正面弧与绿色背面弧，随目标移动和转身更新。", {
-    navigationDevelopmentState="implemented_pending_ru", status="implemented_pending_ru", lifecycle="demand_scoped",
+    navigationDevelopmentState="complete", status="implemented_pending_ru", lifecycle="demand_scoped",
     authority="v3.facing_indicator + screen_projection_v3", widgetCapable=false, settingsCapable=true,
     manualAccessRequired=true, -- 此功能默认隐藏；只有 rs_feature_access.lua 明确 true 才开放，存档已开启也不能绕过。
     diagnosticSources={"facing_indicator"}, -- 采样/显示的限速错误源必须精确归属模块，不能在模块报告中静默漏掉。

@@ -45,6 +45,7 @@ local function Boot(path,counts)
     end
     function service:ProjectWorldBatch(points,options)
         c.batchReads=c.batchReads+1
+        c.nativeProbeIndex=options.nativeProbeIndex
         assert(options.anchorWorld.x==c.x and options.anchorWorld.z==c.z+0.25,'stale batch anchor')
         local out={}
         for i,p in ipairs(points) do
@@ -55,6 +56,7 @@ local function Boot(path,counts)
         if c.onBatch then c.onBatch(points) end
         return out,c.source,{at=c.now,total=#points,native=c.camera and 0 or #points,
             camera=c.camera and #points or 0,rigidSource=c.source,viewportWidth=c.width,viewportHeight=c.height,
+            nativeFailureIndex=c.nativeFailureIndex,
             metricScreenScaleStatus=c.camera and 'applied' or 'native_or_mixed_skipped'}
     end
     S.Services.ScreenProjectionV3=service
@@ -106,6 +108,18 @@ Test('warm fixed radii avoid every per-point direction multiplication',function(
     assert(warm==0,'unchanged radius multiplied '..warm..' cached directions')
     assert(c.worldReads==9 and c.metricReads==9 and c.batchReads==9,'changed sampling cadence')
     Near(R.Authority.rows[1].points[1].x,1298)
+end)
+Test('one range geometry keeps only its current native probe hint',function()
+    local S,R,c=Boot(sourcePath,{96,96})
+    local lastPoint=R.RangeLastBatch.total
+    c.nativeFailureIndex=lastPoint
+    Refresh(R,c);assert(c.nativeProbeIndex==nil)
+    Refresh(R,c);assert(c.nativeProbeIndex==lastPoint)
+    R.State.circles[2].pointCount=24
+    Refresh(R,c);assert(c.nativeProbeIndex==nil,'rebuilt geometry reused an old point index')
+    c.nativeFailureIndex=nil
+    Refresh(R,c)
+    Refresh(R,c);assert(c.nativeProbeIndex==nil,'a healthy batch must clear its hint')
 end)
 Test('calibration verification is one batch operation independent of circles',function()
     local counts={};for i=1,64 do counts[i]=3 end

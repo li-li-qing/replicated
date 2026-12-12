@@ -9,11 +9,14 @@ local A=S.Api
 A.CapabilityCooldownContractVersion = 1
 A.capabilityLastAttemptAt = {}
 
+local function CapabilityCooldown(info)
+    return type(info) == "table" and math.max(0, tonumber(info.Cooldown) or 0) or 0
+end
+
 local function CapabilityCooldownInfo(name)
     if S.ApiCapabilities == nil or type(S.ApiCapabilities.Get) ~= "function" then return nil, 0 end
     local info = S.ApiCapabilities:Get(name)
-    local cooldown = type(info) == "table" and math.max(0, tonumber(info.Cooldown) or 0) or 0
-    return info, cooldown
+    return info, CapabilityCooldown(info)
 end
 
 function A:GetCapabilityCooldownState(name)
@@ -26,8 +29,7 @@ function A:GetCapabilityCooldownState(name)
     return { name = key, cooldownMs = cooldown, lastAttemptAt = last, remainingMs = remaining }
 end
 
-function A:ConsumeCapabilityCooldown(name)
-    local info, cooldown = CapabilityCooldownInfo(name)
+local function ConsumeResolvedCooldown(self, name, info, cooldown)
     if cooldown <= 0 then return true end
     if type(S.NowMs) ~= "function" then return false, "capability clock unavailable" end
     local now = math.max(0, tonumber(S.NowMs()) or 0)
@@ -42,11 +44,16 @@ function A:ConsumeCapabilityCooldown(name)
     return true
 end
 
-function A:IsCapabilityAllowed(name)
+function A:ConsumeCapabilityCooldown(name)
+    local info, cooldown = CapabilityCooldownInfo(name)
+    return ConsumeResolvedCooldown(self, name, info, cooldown)
+end
+
+function A:IsCapabilityAllowed(name, includeRecord)
     if S.ApiCapabilities == nil or type(S.ApiCapabilities.IsAllowed) ~= "function" then
         return false, "capability registry unavailable"
     end
-    return S.ApiCapabilities:IsAllowed(name)
+    return S.ApiCapabilities:IsAllowed(name, includeRecord)
 end
 
 function A:ResolveCapabilityHost(name, fallback)
@@ -82,13 +89,18 @@ end
 
 -- 全局函数（如 ConvertWorldToScreen）不传 _G 作 self；X2*/UI 方法仍显式传宿主。
 function A:CallGlobalCapability(name, ...)
-    local allowed, reason = self:IsCapabilityAllowed(name)
+    local allowed, reason, info = self:IsCapabilityAllowed(name, true)
     if allowed ~= true then return false, nil, "capability blocked: " .. tostring(reason or name) end
-    local info = S.ApiCapabilities ~= nil and type(S.ApiCapabilities.Get) == "function" and S.ApiCapabilities:Get(name) or nil
+    local resolved = type(info) == "table"
+    if not resolved and S.ApiCapabilities ~= nil and type(S.ApiCapabilities.Get) == "function" then
+        info = S.ApiCapabilities:Get(name)
+    end
     local methodName = type(info) == "table" and tostring(info.Method or "") or ""
     local fn = methodName ~= "" and rawget(_G, methodName) or nil
     if type(fn) ~= "function" then return false, nil, "global capability unavailable: " .. tostring(name) end
-    local paced, paceErr = self:ConsumeCapabilityCooldown(name)
+    local paced, paceErr
+    if resolved then paced, paceErr = ConsumeResolvedCooldown(self, name, info, CapabilityCooldown(info))
+    else paced, paceErr = self:ConsumeCapabilityCooldown(name) end
     if paced ~= true then return false, nil, paceErr end
     -- Lua 5.1 的 pcall 可原样传入参数，包括中间和末尾的 nil，无需另建参数表或闭包。
     local ok, a, b, c, d = pcall(fn, ...)

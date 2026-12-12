@@ -62,6 +62,26 @@ local function Boot()
     return P,c
 end
 
+Test('moving player and turning camera discard old translations but stationary jitter is averaged',function()
+    local P,c=Boot()
+    local playerX,camX,turn,screenX=0,0,0,960
+    UIParent.GetViewCameraPos=function()return {x=camX,y=-100,z=5} end
+    UIParent.GetViewCameraDir=function()return {x=turn,y=1,z=0} end
+    X2Unit.GetUnitScreenPosition=function()return screenX,540,1 end
+    local function Center()
+        c.now=c.now+26
+        local anchor={x=playerX,y=0,z=0.25}
+        local points=P:ProjectWorldBatch({anchor},{easyPullCompat=true,rigidBatch=true,aspectSafeCamera=true,
+            anchorWorld=anchor,anchorUnit='player',stabilizeAnchor=true})
+        return points[1].x
+    end
+    Near(Center(),960,'initial center')
+    screenX=962;Near(Center(),961,'still jitter')
+    screenX=960;playerX=0.5;Near(Center(),960,'player movement')
+    camX=0.5;Near(Center(),960,'camera movement')
+    turn=0.005;Near(Center(),960,'camera rotation')
+    screenX=962;Near(Center(),961,'still after turn')
+end)
 Test('no target and transient missing FOV cannot draw a different assumed radius',function()
     local P,c=Boot(); c.hasTarget=false
     c.fov=math.pi/3;local before=c:Ring()
@@ -130,6 +150,58 @@ Test('batch captures camera and anchor geometry without further Native reads',fu
     Near(facts.anchorWorldZ,0.25,'anchor height')
     assert(facts.cameraPosition.x==0 and facts.cameraPosition.y==-100 and facts.cameraPosition.z==5)
     local reads=c.reads;P:GetHealth();assert(c.reads==reads,'health getter queried Native')
+end)
+Test('camera anchor bounds query extra UI metrics only when they can affect acceptance',function()
+    local P,c=Boot()
+    local reads=0
+    function ReplicatedSuite.Api:GetUiMetrics() reads=reads+1;return 2800,1600,1,2800,1600 end
+    for i=1,12 do
+        local points,_,facts=c:Ring(1.25)
+        assert(facts.calibrationStatus=='applied' and points[1].visible and facts.metricScreenScaleStatus=='applied')
+        Near(points[1].x,1027.5,'scaled ring')
+    end
+    print('RANGE_CAMERA_BOUNDS frames=12 extraMetrics='..reads)
+    assert(reads==0,'ordinary offsets re-read extended UI metrics')
+    X2Unit.GetUnitScreenPosition=function()return 3160,540,1 end
+    local _,_,facts=c:Ring(1);assert(facts.calibrationStatus=='applied' and reads==1)
+    X2Unit.GetUnitScreenPosition=function()return 4460,540,1 end
+    _,_,facts=c:Ring(1);assert(facts.calibrationStatus=='rejected' and reads==2)
+end)
+Test('rigid fallback probes the last failed point then restores native order and depth',function()
+    local P=Boot()
+    local attempts,failedPoint={},192
+    function ReplicatedSuite.Api:CallGlobalCapability(name,x,y)
+        assert(name=='ConvertWorldToScreen')
+        attempts[#attempts+1]=x
+        return true,900+x,nil,300+y,x==failedPoint and -1 or x
+    end
+    local points={}
+    for index=1,192 do points[index]={x=index,y=0,z=0.25} end
+    local options={easyPullCompat=true,rigidBatch=true,aspectSafeCamera=true}
+    local _,_,batch=P:ProjectWorldBatch(points,options)
+    assert(batch.rigidSource=='camera' and #attempts==192)
+    assert(batch.nativeFailureIndex==192 and batch.nativeAttempts==192)
+    Near(batch.depthMin,math.sqrt(1+100^2+4.75^2),'minimum camera distance')
+    Near(batch.depthMax,math.sqrt(192^2+100^2+4.75^2),'maximum camera distance')
+
+    options.nativeProbeIndex=batch.nativeFailureIndex
+    attempts={}
+    local rows,_,after=P:ProjectWorldBatch(points,options)
+    assert(#attempts==1 and attempts[1]==192 and after.nativeAttempts==1)
+    assert(after.rigidSource=='camera' and after.camera==192 and rows[1].source=='easypull_camera')
+
+    failedPoint=37
+    attempts={}
+    _,_,after=P:ProjectWorldBatch(points,options)
+    assert(#attempts==38 and attempts[1]==192 and after.nativeFailureIndex==37)
+
+    failedPoint=nil
+    options.nativeProbeIndex=after.nativeFailureIndex
+    attempts={}
+    rows,_,after=P:ProjectWorldBatch(points,options)
+    assert(#attempts==192 and attempts[1]==37 and after.rigidSource=='native' and after.nativeFailureIndex==nil)
+    assert(after.nativeAttempts==192 and after.depthMin==1 and after.depthMax==192)
+    for index,point in ipairs(rows) do assert(point.x==900+index and point.source=='native') end
 end)
 print('RANGE STABILITY RESULT '..passed..' passed / '..failed..' failed ('.._VERSION..')')
 assert(failed==0,tostring(failed)..' range stability regressions')

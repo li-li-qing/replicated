@@ -240,6 +240,7 @@ presentation/v3/rs_v3_workspace.lua
 presentation/v3/widgets/rs_v3_module_diagnostics_window.lua
 presentation/v3/widgets/rs_v3_widget_host.lua
 presentation/v3/widgets/rs_v3_alert_hud.lua
+presentation/v3/widgets/rs_v3_guide_point_batch.lua
 presentation/v3/widgets/rs_v3_combat_visual_guides.lua
 presentation/v3/widgets/rs_v3_facing_indicator.lua
 presentation/v3/widgets/rs_v3_treasure_controls.lua

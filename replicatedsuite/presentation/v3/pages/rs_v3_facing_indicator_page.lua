@@ -67,7 +67,7 @@ local function Build(parent,route)
         if not field then return nil,"正背面数值控件创建失败："..key end
         fields[#fields+1]=field
     end
-    RSUI:Text({id="v3_facing_calibration_hint",parent=root,text="朝向校准默认 0°。实机若发现前后相反，设为 180°；如果偏向侧面，可用 ±90°核对。半径按目标体型手动调整。",
+    RSUI:Text({id="v3_facing_calibration_hint",parent=root,text=string.format("朝向校准默认 %d°。如果方向有偏差，可用实际目标微调。半径按目标体型手动调整。", F.DefaultAngleOffset),
         fontSize=10,tone="muted",overflow="wrap",slot={size="auto",minHeight=42,hAlign="fill"}})
     status=RSUI:Text({id="v3_facing_status",parent=root,text="设置可在功能关闭时保存。",fontSize=10,tone="muted",overflow="wrap",slot={size="auto",minHeight=24,hAlign="fill"}})
     function root:Refresh()

@@ -15,12 +15,16 @@ local function Test(name,fn)
     else failed=failed+1;print('FAIL unit-lines-hotpath '..name..': '..tostring(err))end
 end
 local function Boot()
-    local c={native=0,world=0,batches=0,now=0,screen={
+    local c={native=0,world=0,batches=0,now=0,worldPoints={},screen={
         player={200,300,1},target={600,400,1},targettarget={1000,500,1},
         watchtarget={300,700,1},watchtargettarget={800,800,1}}}
     X2Unit={GetUnitScreenPosition=function(_,token)
         c.native=c.native+1;local p=c.screen[token];if p then return p[1],p[2],p[3]end
-    end,GetUnitWorldPositionByTarget=function()c.world=c.world+1;return nil end}
+    end,GetUnitWorldPositionByTarget=function(_,token)
+        c.world=c.world+1
+        local point=c.worldPoints[token]
+        if point then return unpack(point) end
+    end}
     UIParent={GetScreenWidth=function()return 1920 end,GetScreenHeight=function()return 1080 end}
     ConvertWorldToScreen=nil
     local S,_,disk=H.Boot()
@@ -118,10 +122,40 @@ Test('all sixteen enabled topologies keep ordered unique current native reads',f
         assert(F.Authority:Refresh('topology'))
         if #expected==0 then assert(requested==nil and c.batches==batches)
         else SameArray(requested,expected);assert(c.batches==batches+1)end
-        assert(c.native-native==#expected and c.world-world==#expected)
+        assert(c.native-native==#expected)
+        assert(c.world==world,'complete screen data should not read world coordinates')
         local active=0;for i=1,4 do if F.State[flags[i]]then active=active+1 end end
         assert(#F.Authority.rows==active)
     end
+end)
+Test('behind-camera depth is conclusive and missing screen falls back without rereading it',function()
+    local S,F,_,c=Boot()
+    c.screen.target={600,400,-1}
+    local native,world=c.native,c.world
+    assert(F.Authority:Refresh('behind_camera'))
+    assert(c.native-native==5 and c.world==world)
+    assert(F.Diagnostics.endpoints.target.reason=='behind_camera' and #F.Authority.rows==2)
+
+    c.screen.target=nil
+    c.worldPoints.target={8,14,0}
+    ConvertWorldToScreen=function(x,y,z) return 600,400,1 end
+    native,world=c.native,c.world
+    assert(F.Authority:Refresh('recover_target'))
+    assert(c.native-native==5 and c.world-world==5,'fallback must reuse the current screen reads')
+    assert(F.Diagnostics.endpoints.target.source=='world_fallback' and #F.Authority.rows==4)
+
+    c.worldPoints.player={8,14,0}
+    assert(F.Authority:Refresh('aliased_world'))
+    assert(not F.Diagnostics.endpoints.target.visible,'world alias cannot replace missing screen position')
+end)
+Test('unavailable focus only reads missing world endpoints when none can be recovered',function()
+    local S,F,_,c=Boot()
+    c.screen.watchtarget,c.screen.watchtargettarget=nil,nil
+    local world,native=c.world,c.native
+    assert(F.Authority:Refresh('no_focus'))
+    assert(c.world-world==2 and c.native-native==5,'world calls should stop at the two missing focus endpoints')
+    assert(#F.Authority.rows==2 and F.Diagnostics.endpoints.target.visible)
+    assert(F.Diagnostics.endpoints.watchtarget.worldError~=nil)
 end)
 Test('batch provider mutation cannot poison next input or its topology',function()
     local S,F,P,c=Boot();local previous

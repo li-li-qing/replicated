@@ -688,14 +688,18 @@ function L:ResolveSuiteOwnedViewportLogicalRect(widget) -- Suite Popup 只接受
     }
 end
 
-function L:ResolveViewportLogicalRect(widget)
+function L:ResolveViewportLogicalRect(widget, originOnly)
     if widget == nil then return nil, nil, nil, nil, { source = "widget_missing", coordinateSpace = "viewport-logical-v1" } end
-    local context = self:GetContext()
     local rawX, rawY, offsetKnown = ReadEffectivePair(widget, "GetEffectiveOffset")
-    local rawW, rawH, extentKnown = ReadEffectivePair(widget, "GetEffectiveExtent")
     if offsetKnown == true then
         local rootX, rootY, rootKnown = ReadEffectivePair(UIParent, "GetEffectiveOffset")
+        -- 两个实时原点重合时，任何有效缩放下局部原点都是零。完整矩形请求仍需测量尺寸。
+        if originOnly and rootKnown and rawX==rootX and rawY==rootY and math.abs(rawX)<math.huge and math.abs(rawY)<math.huge then
+            return 0, 0
+        end
         if rootKnown ~= true then rootX, rootY = 0, 0 end
+        local context = self:GetContext()
+        local rawW, rawH, extentKnown = ReadEffectivePair(widget, "GetEffectiveExtent")
         local scale, scaleSource, score = self:ResolveEffectiveGeometryScale(widget, rawW, rawH, context)
         local x, y = (rawX - rootX) / scale, (rawY - rootY) / scale
         local width, height
@@ -785,9 +789,9 @@ end
 
 -- 先减 UIParent 原始原点，再转换一次到逻辑坐标。不能先用旧 GetLogicalRect 除缩放再减原点，
 -- 否则 Effective API 已返回逻辑单位时会产生双重偏移。
-function L:GetUiParentLocalOrigin(widget)
+function L:GetUiParentLocalOrigin(widget, originOnly)
     if widget == nil then return 0, 0, false, "widget_missing" end
-    local widgetX, widgetY, _, _, info = self:ResolveViewportLogicalRect(widget)
+    local widgetX, widgetY, _, _, info = self:ResolveViewportLogicalRect(widget, originOnly)
     widgetX, widgetY = tonumber(widgetX), tonumber(widgetY)
     if widgetX == nil or widgetY == nil then
         return 0, 0, false, type(info) == "table" and tostring(info.source or "origin_unavailable") or "origin_unavailable"

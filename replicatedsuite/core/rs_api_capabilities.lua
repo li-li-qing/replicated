@@ -58,25 +58,31 @@ function R:Describe(name)
     return info and Copy(info) or nil
 end
 
-function R:ObserveStaticState(name)
-    local info = self:Get(name)
-    if info == nil then return false, "unregistered capability" end
+local function ObserveStaticRecord(info)
     local host = ResolveHost(info.Namespace)
     local available = host ~= nil and type(host[info.Method]) == "function"
     info.StaticState = available and "Available" or "Unavailable"
     return available, info.StaticState
 end
 
-function R:IsAllowed(name)
+function R:ObserveStaticState(name)
+    local info = self:Get(name)
+    if info == nil then return false, "unregistered capability" end
+    return ObserveStaticRecord(info)
+end
+
+function R:IsAllowed(name, includeRecord)
     local info = self:Get(name)
     if info == nil then return false, "unregistered capability" end
     local official = tostring(info.OfficialState or "Unknown")
     if official == "Removed" or official == "OfficialDisabled" then return false, official end
-    local available = self:ObserveStaticState(name)
+    local available = ObserveStaticRecord(info)
     if available ~= true then return false, "Unavailable" end
     if tostring(info.RuntimeState) == "RuntimeFailed" or tostring(info.RuntimeState) == "CrashRisk" then
         return false, info.RuntimeState
     end
+    -- 调用方可在本次受检调用中复用同一记录，不跨帧缓存权限。
+    if includeRecord == true then return true, nil, info end
     return true, nil
 end
 

@@ -191,10 +191,10 @@ function F:CreateChild(parent, kind, physicalId, index, visible)
     local ok, widget = pcall(function()
         return parent:CreateChildWidget(kind, physicalId, tonumber(index) or 0, visible ~= false)
     end)
-    if ok ~= true or widget == nil then
+    if ok ~= true or not widget then
         self:RollbackPhysicalId(physicalId)
         self.failures = (tonumber(self.failures) or 0) + 1
-        local detail = tostring(ok and "CreateChildWidget returned nil" or widget)
+        local detail = ok and ("CreateChildWidget returned "..tostring(widget)) or tostring(widget)
         RecordFactoryFailure("NATIVE_CHILD_CREATE_FAILED", physicalId, detail)
         return nil, detail
     end

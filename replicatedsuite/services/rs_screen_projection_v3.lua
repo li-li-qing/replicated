@@ -30,35 +30,42 @@ P.metrics.failuresByReason = P.metrics.failuresByReason or {}
 
 local function N(v) v=tonumber(v); if v==nil or v~=v or v==math.huge or v==-math.huge then return nil end; return v end
 
--- 仅对同一 context 内 Native 玩家锚点与 Camera 投影的平移差作六样本平均，不平滑半径或存档。
--- 分辨率/FOV 变化后换 context，避免旧校准污染。
-function P:_StabilizeRangeAnchorOffset(frame, rawDx, rawDy)
+-- 只在玩家和镜头静止时平滑 Native 锚点抖动。移动时沿用旧平移差会使圆心落后数帧。
+function P:_StabilizeRangeAnchorOffset(frame, rawDx, rawDy, ax, ay, az)
     rawDx,rawDy=N(rawDx),N(rawDy)
     if type(frame)~="table" or rawDx==nil or rawDy==nil then return rawDx,rawDy,nil end
-    local contextKey=string.format("%dx%d/f%.8f",math.floor(N(frame.screenW) or 0),math.floor(N(frame.screenH) or 0),N(frame.focal) or 0)
     local state=type(self.rangeAnchorStabilizer)=="table" and self.rangeAnchorStabilizer or nil
-    if state==nil or state.contextKey~=contextKey then
-        state={contextKey=contextKey,samples={},lastRawDx=nil,lastRawDy=nil}
+    if state==nil then
+        state={samples={}}
         self.rangeAnchorStabilizer=state
     end
     local now=S.NowMs and math.max(0,N(S.NowMs()) or 0) or 0
-    local samples=state.samples
-    -- 只平均小抖动；锚点明显跳变或长时间未用 Camera fallback 时丢弃旧样本，避免真实变化被拖慢。
-    -- 阈值只影响屏幕平移差，不改世界坐标或半径。
-    if (#samples>0 and ((state.stableDx~=nil and math.abs(rawDx-state.stableDx)>12)
-        or (state.stableDy~=nil and math.abs(rawDy-state.stableDy)>12)))
-        or (now>0 and tonumber(state.lastAt)~=nil and now-(tonumber(state.lastAt) or 0)>500) then
-        samples={}
-        state.samples=samples
+    local count=state.sampleCount or 0
+    if count>0 and (state.ax~=ax or state.ay~=ay or state.az~=az
+        or state.cx~=frame.cx or state.cy~=frame.cy or state.cz~=frame.cz
+        or state.fx~=frame.fx or state.fy~=frame.fy or state.fz~=frame.fz
+        or state.width~=frame.screenW or state.height~=frame.screenH or state.focal~=frame.focal
+        or math.abs(rawDx-state.stableDx)>12 or math.abs(rawDy-state.stableDy)>12
+        or now<state.lastAt or now-state.lastAt>500) then
+        count=0
     end
-    samples[#samples+1]={x=rawDx,y=rawDy}
-    while #samples>6 do table.remove(samples,1) end
+    state.ax,state.ay,state.az=ax,ay,az
+    state.cx,state.cy,state.cz=frame.cx,frame.cy,frame.cz
+    state.fx,state.fy,state.fz=frame.fx,frame.fy,frame.fz
+    state.width,state.height,state.focal=frame.screenW,frame.screenH,frame.focal
+    -- 固定六个槽。重置后从第一个槽重新写入，不为每个移动帧创建新表。
+    local samples=state.samples
+    local index=count==0 and 1 or (state.index%6+1)
+    local sample=samples[index]
+    if not sample then sample={};samples[index]=sample end
+    sample.x,sample.y=rawDx,rawDy
+    count=math.min(6,count+1)
     local sx,sy=0,0
-    for i=1,#samples do sx=sx+samples[i].x;sy=sy+samples[i].y end
-    local stableDx,stableDy=sx/#samples,sy/#samples
+    for i=1,count do sx=sx+samples[i].x;sy=sy+samples[i].y end
+    local stableDx,stableDy=sx/count,sy/count
     state.lastRawDx,state.lastRawDy=rawDx,rawDy
     state.stableDx,state.stableDy=stableDx,stableDy
-    state.sampleCount=#samples
+    state.sampleCount,state.index=count,index
     state.lastAt=now
     return stableDx,stableDy,state
 end
@@ -460,13 +467,30 @@ function P:_ProjectWithCamera(wx, wy, wz)
     return self:_ProjectWithCameraFrame(frame,wx,wy,wz)
 end
 
+local function ReadRigidNativePoint(point)
+    local wx,wy,wz=N(point and point.x),N(point and point.y),N(point and point.z)
+    if wx==nil or wy==nil or wz==nil then return nil,0 end
+    local ok,sx,_,sy,depth=S.Api:CallGlobalCapability("ConvertWorldToScreen",wx,wy,wz)
+    sx,sy,depth=N(sx),N(sy),N(depth)
+    if ok~=true or sx==nil or sy==nil or depth==nil or depth<=0 then return nil,1 end
+    return {visible=true,x=sx,y=sy,depth=depth,source="native"},1
+end
+
+-- selectDetail 返回互异的候选输入索引。输出保留输入索引，未选中的位置为 nil；
+-- 实际点数由 facts.total 给出。nil 取完整后缀，空数组不取补点。
+local NO_DETAIL={}
+local function SelectDetail(options,points,scale,dx,dy,width,height)
+    if type(options.selectDetail)=="function" then return options:selectDetail(points,scale,dx,dy,width,height) end
+    if not options:needsDetail(points,scale,dx,dy,width,height) then return NO_DETAIL end
+end
+
 -- 范围圈每样本可投影数十点；可选全局 projector 不可用时，整个批次只捕获一次摄像机基向量，不能每点调用三个 getter。
 function P:ProjectWorldBatch(points, options)
     options = type(options) == "table" and options or {}
     local source=type(points)=="table" and points or {}
     local out={}
     if #source==0 then
-        local facts={ at=(S.NowMs and S.NowMs() or 0), total=0, native=0, camera=0, nativeRejected=0, cameraRejected=0,
+        local facts={ at=(S.NowMs and S.NowMs() or 0), total=0, native=0, nativeAttempts=0, camera=0, nativeRejected=0, cameraRejected=0,
             mode=options.easyPullCompat==true and "easypull_native_then_worldtoscreen" or (options.nativeOnly==true and "native_only" or "native_then_camera") }
         self.lastWorldBatch=facts
         return out,"empty",facts
@@ -479,60 +503,96 @@ function P:ProjectWorldBatch(points, options)
     local nativeAvailable = S.Api~=nil and type(S.Api.CallGlobalCapability)=="function"
     local frame, frameErr, frameTried = nil, nil, false
     local nativeAccepted, cameraAccepted, nativeRejected, cameraRejected = 0, 0, 0, 0
+    local nativeAttempts, nativeFailureIndex = 0, nil
     local cameraRejectedBehind, cameraRejectedNear = 0, 0
     local depthMin, depthMax = nil, nil
     local rigidSource = nil
+    local total=#source
+    local selective=type(options.selectDetail)=="function"
+    local prefix=(selective or type(options.needsDetail)=="function") and tonumber(options.samplePrefix) or nil
+    if not rigidBatch or not prefix or prefix<1 or prefix>=total or prefix%1~=0 then prefix=nil end
+    local finishCamera
 
     -- rigidBatch 不能混用两套投影，否则单点在 Native 恢复时跳动。先验整批 Native，任一点不完整就整批用同一 Camera frame。
     -- 其它调用默认保留逐点策略。
     if rigidBatch then
         local nativeRows, allNative = {}, nativeAvailable == true
         if allNative then
-            for index=1,#source do
-                local point=source[index]
-                local wx,wy,wz=N(point and point.x),N(point and point.y),N(point and point.z)
-                if wx==nil or wy==nil or wz==nil then allNative=false;break end
-                local ok,sx,_,sy,depth=S.Api:CallGlobalCapability("ConvertWorldToScreen",wx,wy,wz)
-                sx,sy,depth=N(sx),N(sy),N(depth)
-                if ok~=true or sx==nil or sy==nil or depth==nil or depth<=0 then allNative=false;break end
-                nativeRows[index]={visible=true,x=sx,y=sy,depth=depth,source="native"}
+            -- 调用者可提前验证上一批失败的点。每个点仍读当前帧的数据，存放顺序保持输入索引。
+            local probe = N(options.nativeProbeIndex)
+            if probe == nil or probe <= 1 or probe > #source or probe % 1 ~= 0 then probe = nil end
+            -- 失败点优先探测。只有本帧也选中它，才把探测结果计入输出及深度范围。
+            local probeRow
+            if probe then
+                probeRow,nativeAttempts=ReadRigidNativePoint(source[probe])
+                if not probeRow then allNative=false;nativeFailureIndex=probe end
             end
-        end
-        if allNative and #nativeRows==#source then
-            out=nativeRows;nativeAccepted=#source;nativeRejected=0;rigidSource="native"
-            for index=1,#source do
-                local depth=out[index].depth
+            local checkPrefix=prefix and (selective or not probe or probe<=prefix)
+            local step,selected=1,nil
+            while allNative and step<=total do
+                if checkPrefix and step==prefix+1 then
+                    local width,height=self:GetUiParentViewport()
+                    selected=SelectDetail(options,nativeRows,1,0,0,width,height)
+                    if selected then
+                        total=prefix+#selected
+                        if step>total then break end
+                    end
+                end
+                local index=selected and selected[step-prefix] or step
+                local row=probeRow
+                if index~=probe then
+                    local attempts
+                    row,attempts=ReadRigidNativePoint(source[index])
+                    nativeAttempts=nativeAttempts+attempts
+                end
+                if not row then allNative=false;nativeFailureIndex=index;break end
+                nativeRows[index]=row
+                local depth=row.depth
                 if depthMin==nil or depth<depthMin then depthMin=depth end
                 if depthMax==nil or depth>depthMax then depthMax=depth end
+                step=step+1
             end
-            self.metrics.nativeProjects=(tonumber(self.metrics.nativeProjects) or 0)+#source
+        end
+        if allNative then
+            out=nativeRows;nativeAccepted=total;rigidSource="native"
+            self.metrics.nativeProjects=(tonumber(self.metrics.nativeProjects) or 0)+total
         else
-            nativeAccepted=0;nativeRejected=#source;rigidSource="camera"
+            depthMin,depthMax=nil,nil
+            total=#source -- Camera 按自己的本帧校准结果重新选段。
+            nativeRejected=total;rigidSource="camera"
             frameTried=true
             if easyPullCompat then
                 if aspectSafeCamera then frame,frameErr=self:_BuildRangeAspectSafeCameraFrame()
                 else frame,frameErr=self:_BuildEasyPullCameraFrame() end
             else frame,frameErr=self:_BuildCameraFrame() end
-            for index=1,#source do
-                local point=source[index]
-                local wx,wy,wz=N(point and point.x),N(point and point.y),N(point and point.z)
-                local sx,sy,depth,pointErr
-                if frame~=nil and wx~=nil and wy~=nil and wz~=nil then
-                    if easyPullCompat then sx,sy,depth,pointErr=self:_ProjectWithEasyPullCameraFrame(frame,wx,wy,wz)
-                    else sx,sy,depth=self:_ProjectWithCameraFrame(frame,wx,wy,wz) end
+            local function ProjectCameraPoints(first,last,selected)
+                for i=first,last do
+                    local index=selected and selected[i] or i
+                    local point=source[index]
+                    local wx,wy,wz=N(point and point.x),N(point and point.y),N(point and point.z)
+                    local sx,sy,depth,pointErr
+                    if frame~=nil and wx~=nil and wy~=nil and wz~=nil then
+                        if easyPullCompat then sx,sy,depth,pointErr=self:_ProjectWithEasyPullCameraFrame(frame,wx,wy,wz)
+                        else sx,sy,depth=self:_ProjectWithCameraFrame(frame,wx,wy,wz) end
+                    end
+                    if sx~=nil and sy~=nil and depth~=nil and depth>0 then
+                        out[index]={visible=true,x=sx,y=sy,depth=depth,source=easyPullCompat and "easypull_camera" or "camera_per_point"}
+                        cameraAccepted=cameraAccepted+1
+                        if depthMin==nil or depth<depthMin then depthMin=depth end
+                        if depthMax==nil or depth>depthMax then depthMax=depth end
+                        self.metrics.cameraProjects=(tonumber(self.metrics.cameraProjects) or 0)+1
+                    else
+                        cameraRejected=cameraRejected+1
+                        if pointErr=="behind_camera" then cameraRejectedBehind=cameraRejectedBehind+1
+                        elseif pointErr=="camera_forward_too_small" or pointErr=="camera_point_too_close" then cameraRejectedNear=cameraRejectedNear+1 end
+                        out[index]={visible=false,reason=frameErr or pointErr or "camera_projection_unavailable"}
+                    end
                 end
-                if sx~=nil and sy~=nil and depth~=nil and depth>0 then
-                    out[index]={visible=true,x=sx,y=sy,depth=depth,source=easyPullCompat and "easypull_camera" or "camera_per_point"}
-                    cameraAccepted=cameraAccepted+1
-                    if depthMin==nil or depth<depthMin then depthMin=depth end
-                    if depthMax==nil or depth>depthMax then depthMax=depth end
-                    self.metrics.cameraProjects=(tonumber(self.metrics.cameraProjects) or 0)+1
-                else
-                    cameraRejected=cameraRejected+1
-                    if pointErr=="behind_camera" then cameraRejectedBehind=cameraRejectedBehind+1
-                    elseif pointErr=="camera_forward_too_small" or pointErr=="camera_point_too_close" then cameraRejectedNear=cameraRejectedNear+1 end
-                    out[index]={visible=false,reason=frameErr or pointErr or "camera_projection_unavailable"}
-                end
+            end
+            ProjectCameraPoints(1,prefix or total)
+            if prefix then
+                if cameraAccepted==0 or (cameraRejected>0 and not selective) then ProjectCameraPoints(prefix+1,total)
+                else finishCamera=ProjectCameraPoints end
             end
         end
     else
@@ -545,6 +605,7 @@ function P:ProjectWorldBatch(points, options)
             local placed=false
             local nativeReturnedPoint=false
             if nativeAvailable then
+                nativeAttempts = nativeAttempts + 1
                 local ok,sx,_,sy,depth=S.Api:CallGlobalCapability("ConvertWorldToScreen",wx,wy,wz)
                 sx,sy,depth=N(sx),N(sy),N(depth)
                 -- EasyPull ProjectWorldToScreen 在三个值齐全时立即返回原生结果；正 depth 剔除归调用者，不通
@@ -624,27 +685,22 @@ function P:ProjectWorldBatch(points, options)
             local rawDx,rawDy=anchorX-projectedX,anchorY-projectedY
             local dx,dy=rawDx,rawDy
             local stabilizer=nil
-            if options.stabilizeAnchor==true then dx,dy,stabilizer=self:_StabilizeRangeAnchorOffset(frame,rawDx,rawDy) end
+            if options.stabilizeAnchor==true then dx,dy,stabilizer=self:_StabilizeRangeAnchorOffset(frame,rawDx,rawDy,awx,awy,awz) end
             calibrationRawDx,calibrationRawDy=rawDx,rawDy
             calibrationStableDx,calibrationStableDy=dx,dy
             calibrationStableSamples=type(stabilizer)=="table" and tonumber(stabilizer.sampleCount) or nil
-            local _,_,_,logicalW,logicalH=nil,nil,nil,nil,nil
-            if S.Api~=nil and type(S.Api.GetUiMetrics)=="function" then
-                local okMetrics,sw,sh,_,lw,lh=pcall(function() return S.Api:GetUiMetrics() end)
+            local boundW=math.max(1024,N(frame.screenW) or 0)
+            local boundH=math.max(768,N(frame.screenH) or 0)
+            local absX,absY=math.abs(dx),math.abs(dy)
+            -- 扩展界面尺寸只会放宽界限；偏移已在本帧视口内时无需重复读取 Native。
+            if (absX>boundW or absY>boundH) and S.Api and type(S.Api.GetUiMetrics)=="function" then
+                local okMetrics,sw,sh,_,lw,lh=pcall(S.Api.GetUiMetrics,S.Api)
                 if okMetrics then
-                    logicalW=math.max(N(sw) or 0,N(lw) or 0)
-                    logicalH=math.max(N(sh) or 0,N(lh) or 0)
+                    boundW=math.max(boundW,N(sw) or 0,N(lw) or 0)
+                    boundH=math.max(boundH,N(sh) or 0,N(lh) or 0)
                 end
             end
-            local boundW=math.max(1024,N(frame and frame.screenW) or 0,N(logicalW) or 0)
-            local boundH=math.max(768,N(frame and frame.screenH) or 0,N(logicalH) or 0)
-            if math.abs(dx)<=boundW and math.abs(dy)<=boundH then
-                for index=1,#source do
-                    local row=out[index]
-                    if type(row)=="table" and row.visible==true and row.source=="easypull_camera" then
-                        row.x=row.x+dx; row.y=row.y+dy
-                    end
-                end
+            if absX<=boundW and absY<=boundH then
                 calibrationStatus="applied"
                 calibrationDx,calibrationDy=dx,dy
                 calibrationAnchorX,calibrationAnchorY=anchorX,anchorY
@@ -676,13 +732,6 @@ function P:ProjectWorldBatch(points, options)
                 if math.abs(metricScreenScale-1)<=0.0001 then
                     metricScreenScaleStatus="identity"
                 else
-                    for index=1,#source do
-                        local row=out[index]
-                        if type(row)=="table" and row.visible==true and row.source=="easypull_camera" then
-                            row.x=anchorX+(row.x-anchorX)*metricScreenScale
-                            row.y=anchorY+(row.y-anchorY)*metricScreenScale
-                        end
-                    end
                     metricScreenScaleStatus="applied"
                 end
             else
@@ -695,9 +744,40 @@ function P:ProjectWorldBatch(points, options)
         end
     end
 
+    -- 用本批实际校准的间距与边界决定是否补点；追加点沿用同一镜头、原生锚点和缩放。
+    if finishCamera then
+        local scale=metricScreenScaleStatus=="applied" and metricScreenScale or 1
+        local dx=(calibrationDx or 0)*scale+(metricAnchorX or 0)*(1-scale)
+        local dy=(calibrationDy or 0)*scale+(metricAnchorY or 0)*(1-scale)
+        local selected=SelectDetail(options,out,scale,dx,dy,frame.screenW,frame.screenH)
+        if selected then
+            finishCamera(1,#selected,selected)
+            total=prefix+#selected
+        else
+            finishCamera(prefix+1,total)
+        end
+        nativeRejected=total
+    end
+
+    -- 平移和绕锚点缩放共用一次遍历，保持原先逐点的运算次序。
+    if calibrationStatus=="applied" then
+        local scaleApplied=metricScreenScaleStatus=="applied"
+        for index=1,#source do
+            local row=out[index]
+            if row and row.visible==true and row.source=="easypull_camera" then
+                local x,y=row.x+calibrationDx,row.y+calibrationDy
+                if scaleApplied then
+                    x=metricAnchorX+(x-metricAnchorX)*metricScreenScale
+                    y=metricAnchorY+(y-metricAnchorY)*metricScreenScale
+                end
+                row.x,row.y=x,y
+            end
+        end
+    end
+
     local mode=easyPullCompat and "easypull_native_then_worldtoscreen" or (nativeOnly and "native_only" or "native_then_camera")
-    local facts={ at=(S.NowMs and S.NowMs() or 0), total=#source, native=nativeAccepted,
-        camera=cameraAccepted, nativeRejected=nativeRejected, cameraRejected=cameraRejected, frameErr=frameErr,
+    local facts={ at=(S.NowMs and S.NowMs() or 0), total=total, native=nativeAccepted,
+        nativeAttempts=nativeAttempts, nativeFailureIndex=nativeFailureIndex, camera=cameraAccepted, nativeRejected=nativeRejected, cameraRejected=cameraRejected, frameErr=frameErr,
         cameraRejectedBehind=cameraRejectedBehind, cameraRejectedNear=cameraRejectedNear,
         depthMin=depthMin, depthMax=depthMax, mode=mode, calibrationStatus=calibrationStatus,
         calibrationDx=calibrationDx, calibrationDy=calibrationDy, calibrationErr=calibrationErr,
@@ -731,7 +811,7 @@ function P:ProjectWorldBatch(points, options)
     return out,(nativeAccepted>0 and "native" or (easyPullCompat and "easypull_camera" or "camera")),facts
 end
 
-function P:ProjectWorld(wx, wy, wz)
+local function ProjectWorld(self, wx, wy, wz, cameraSample)
     wx,wy,wz=N(wx),N(wy),N(wz); if wx==nil or wy==nil or wz==nil then return nil,nil,nil,"world_point_required" end
     if S.Api ~= nil and type(S.Api.CallGlobalCapability) == "function" then
         local ok, sx, err, sy, depth = S.Api:CallGlobalCapability("ConvertWorldToScreen", wx, wy, wz)
@@ -741,13 +821,27 @@ function P:ProjectWorld(wx, wy, wz)
             return sx,sy,depth~=nil and depth or 1,nil
         end
     end
-    local sx,sy,depth=self:_ProjectWithCamera(wx,wy,wz)
+    local sx,sy,depth
+    if cameraSample == nil then
+        sx,sy,depth=self:_ProjectWithCamera(wx,wy,wz)
+    else
+        -- 只有本点的 Native 投影失败时才读取相机；失败的相机读也只在当前批次复用。
+        if not cameraSample.attempted then
+            cameraSample.attempted = true
+            cameraSample.frame = self:_BuildCameraFrame()
+        end
+        if cameraSample.frame ~= nil then sx,sy,depth=self:_ProjectWithCameraFrame(cameraSample.frame,wx,wy,wz) end
+    end
     if sx~=nil and sy~=nil then
         self.metrics.cameraProjects=(tonumber(self.metrics.cameraProjects) or 0)+1
         return sx,sy,depth or 1,nil
     end
     RecordFailure("world_projection_unavailable")
     return nil,nil,nil,"world_projection_unavailable"
+end
+
+function P:ProjectWorld(wx, wy, wz)
+    return ProjectWorld(self,wx,wy,wz)
 end
 
 function P:ProjectUnitFlexible(unitToken)
@@ -790,8 +884,9 @@ function P:ProjectUnitBatch(unitTokens, options)
     local aliasScreenSeparation = math.max(24, tonumber(options.worldAliasScreenSeparation) or 48)
     local aliasScreenSeparationSq = aliasScreenSeparation * aliasScreenSeparation
 
+    local preferCameraFallback = options.preferCameraFallback == true
     local frame, frameErr = nil, nil
-    if requireFront or options.preferCameraFallback == true then frame,frameErr=self:_BuildCameraFrame() end
+    if requireFront or preferCameraFallback then frame,frameErr=self:_BuildCameraFrame() end
     if requireFront and frame==nil then
         -- 优先前半球分类，摄像机基暂时失败不能永久清空连线；本次调用可使用原生单位投影恢复，下一批次能构造
         -- frame 时立即恢复严格摄像机验证。
@@ -813,19 +908,54 @@ function P:ProjectUnitBatch(unitTokens, options)
     end
     self.metrics.unitBatches=(tonumber(self.metrics.unitBatches) or 0)+1
 
-    -- 第一遍每项世界事实只读一次并推导摄像机事实；原生工作 O(unitCount)，当前最多五个独立 token。仅存调用内
-    -- 批次，不跨帧缓存，让旧 target 不跨目标切换存活。
-    local facts = {}
-    for _,token in ipairs(ordered) do
-        local wx,wy,wz,worldErr=self:GetUnitWorldPosition(token,false)
-        local forward=frame~=nil and CameraForwardDistance(frame,wx,wy,wz) or nil
-        local cameraX,cameraY,cameraDepth=nil,nil,nil
-        if frame~=nil and wx~=nil then
-            cameraX,cameraY,cameraDepth=self:_ProjectWithCameraFrame(frame,wx,wy,wz+worldZOffset)
+    -- 连线使用独立的屏幕坐标。只为缺失的端点尝试世界坐标，有可用的回退点时才读取其余端点以排查别名。
+    local screenFirst = options.deferWorldPosition == true and not requireFront and not preferCameraFallback
+    local facts
+    if screenFirst then
+        local needsWorld = false
+        for _,token in ipairs(ordered) do
+            local x,y,depth,err = self:ProjectUnit(token)
+            if x ~= nil then
+                out[token] = { visible=true, x=x, y=y, depth=depth, source="native_unit" }
+            else
+                out[token] = { visible=false, reason=err or "unit_projection_unavailable", nativeError=err }
+                if err ~= "behind_camera" then needsWorld = true end
+            end
         end
-        facts[token]={ token=token, wx=wx, wy=wy, wz=wz, worldErr=worldErr, forward=forward,
-            cameraX=cameraX, cameraY=cameraY, cameraDepth=cameraDepth,
-            aliasCandidate=false, worldAliased=false }
+        if not needsWorld then return out,"ready" end
+
+        local hasWorldFallback = false
+        for _,token in ipairs(ordered) do
+            local row = out[token]
+            if not row.visible and row.nativeError ~= "behind_camera" then
+                row.wx,row.wy,row.wz,row.worldError = self:GetUnitWorldPosition(token,false)
+                if row.wx ~= nil then hasWorldFallback = true end
+            end
+        end
+        if not hasWorldFallback then return out,"ready" end
+        -- 复用本批屏幕与世界读数。中间坐标留在私有事实表，对外仍只返回投影和诊断。
+        facts, out = out, {}
+    else
+        facts = {}
+    end
+
+    -- 第一遍为尚未读取的端点补世界事实并推导摄像机事实；不跨帧缓存，避免切目标时复用旧坐标。
+    for _,token in ipairs(ordered) do
+        local fact = facts[token] or {}
+        local wx,wy,wz,worldErr
+        if screenFirst and not fact.visible and fact.nativeError ~= "behind_camera" then
+            wx,wy,wz,worldErr = fact.wx,fact.wy,fact.wz,fact.worldError
+        else
+            wx,wy,wz,worldErr = self:GetUnitWorldPosition(token,false)
+        end
+        fact.wx,fact.wy,fact.wz,fact.worldErr = wx,wy,wz,worldErr
+        if frame ~= nil then
+            fact.forward = CameraForwardDistance(frame,wx,wy,wz)
+            if wx ~= nil then
+                fact.cameraX,fact.cameraY,fact.cameraDepth = self:_ProjectWithCameraFrame(frame,wx,wy,wz+worldZOffset)
+            end
+        end
+        facts[token] = fact
     end
 
     -- 先只发现重复候选；单位可真实重合，重复世界坐标本身不能覆盖任何事实。只允许即使世界点在后方也读取原生
@@ -852,7 +982,9 @@ function P:ProjectUnitBatch(unitTokens, options)
         local definitelyBehind=requireFront and worldAvailable and fact.forward<=frontEpsilon
         -- 非 strict 可直接用本次 Native screen，world 仅作回退；strict 仍须证明 world/front。
         -- 不能恢复因 RU 空间不一致而停用的全局相机门。
-        if not requireFront or (worldAvailable and (not definitelyBehind or fact.aliasCandidate==true)) then
+        if screenFirst then
+            fact.nativeX,fact.nativeY,fact.nativeDepth,fact.nativeErr=fact.x,fact.y,fact.depth,fact.nativeError
+        elseif not requireFront or (worldAvailable and (not definitelyBehind or fact.aliasCandidate==true)) then
             local x,y,depth,err=self:ProjectUnit(token)
             fact.nativeX,fact.nativeY,fact.nativeDepth,fact.nativeErr=x,y,depth,err
         end
@@ -877,6 +1009,7 @@ function P:ProjectUnitBatch(unitTokens, options)
         end
     end
 
+    local fallbackCamera
     for _,token in ipairs(ordered) do
         local fact=facts[token]
         local wx,forward=fact.wx,fact.forward
@@ -931,7 +1064,8 @@ function P:ProjectUnitBatch(unitTokens, options)
                     x,y,depth=self:_ProjectWithCameraFrame(frame,wx,fact.wy,fact.wz+worldZOffset)
                     sourceName="camera_world"
                 else
-                    x,y,depth,err=self:ProjectWorld(wx,fact.wy,fact.wz+worldZOffset)
+                    fallbackCamera = fallbackCamera or { attempted=preferCameraFallback }
+                    x,y,depth,err=ProjectWorld(self,wx,fact.wy,fact.wz+worldZOffset,fallbackCamera)
                     sourceName="world_fallback"
                 end
             end

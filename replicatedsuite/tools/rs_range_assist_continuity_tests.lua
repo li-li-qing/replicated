@@ -15,7 +15,7 @@ local function Circle(id, count)
     return { id=id, name='circle '..id, enabled=true, radius=10, pointCount=count or 24,
         pointSize=4, opacity=0.68, color={0.2,0.82,1} }
 end
-local function Boot(counts, dormant)
+local function Boot(counts, dormant, initialDisk)
     local c = {now=0, reads=0, created=0, placements=0, failAnchor=false, failShow=false,
         missingWorld=false, native=true, x=0, z=0, cameraZ=5, cameraY=0,
         cameraDir={x=0,y=1,z=-0.1}, fov=1.57, width=2560, height=1440}
@@ -41,7 +41,7 @@ local function Boot(counts, dormant)
         c.reads=c.reads+1
         if c.native then return 1280+x*5,800+y*2-z,1 end
     end
-    local S, _, disk = H.Boot()
+    local S, _, disk = H.Boot(initialDisk)
     S.NowMs=function()return c.now end
     S.AdvanceClock=function(dt)c.now=c.now+dt end
     S.SafeChat=function()end
@@ -78,7 +78,7 @@ local function Boot(counts, dormant)
     end
     UI.EnsureAnchor=function(_,w,parent,x,y)
         if c.failAnchor then return false,false,'rejected' end
-        c.placements=c.placements+1;w.x,w.y=x,y;return true,true
+        c.placements=c.placements+1;w.x,w.y,w.anchorParent=x,y,parent;return true,true
     end
     UI.SetFontSize=function()return true end
     UI.SetColor=function()return true end
@@ -183,6 +183,27 @@ Test('geometry cache invalidates on count enabled and configuration replacement'
     R.State.circles={Circle(99,12)};R.State.circles[1].radius=20;c.x=10
     R.Authority:Refresh('replacement');local row=R.Authority.rows[1]
     assert(row.circleId==99 and row.points[1].x==1430 and #row.points==12)
+end)
+Test('configured 26ms consumes every due scheduler frame at different frame rates', function()
+    for _,dt in ipairs({16,8,11,20}) do
+        local S,R,G,c=Boot({20})
+        assert(R.Commands:SetRefreshMs(26))
+        local before=R.RangeRefreshHealth and R.RangeRefreshHealth.attempts or 0
+        local last=0
+        local maxGap=0
+        for frame=1,260 do
+            c.x=frame%10
+            local rev=R.Authority.revision
+            c:Step(dt)
+            if R.Authority.revision~=rev then
+                maxGap=math.max(maxGap,frame-last)
+                last=frame
+            end
+        end
+        local h=R.RangeRefreshHealth
+        assert(h.attempts-before==10*dt and h.skippedByCadence==0 and maxGap<=math.ceil(26/dt),
+            ('dt=%d dispatched=%d expected=%d skipped=%d maxGap=%dms'):format(dt,h.attempts-before,10*dt,h.skippedByCadence,maxGap*dt))
+    end
 end)
 Test('last demand releases geometry and cadence phase without clearing settings', function()
     local S,R,G,c=Boot({192});c:Step(16)
@@ -370,7 +391,13 @@ Test('22-unit circle crossing close camera plane submits only in-viewport dots',
     assert(sample.points>0 and sample.points<sample.requestedPoints,'valid range arcs lost/false-size points retained')
     for _,pool in pairs(G.rangePools) do for _,dot in ipairs(pool) do
         if dot.root.visible then
-            assert(dot.root.x>=0 and dot.root.x<=c.width and dot.root.y>=0 and dot.root.y<=c.height,
+            local x,y=dot.root.x,dot.root.y
+            local parent=dot.root.anchorParent
+            if parent~=G.rangeHost then
+                assert(parent.anchorParent==G.rangeHost)
+                x,y=x+parent.x,y+parent.y
+            end
+            assert(x>=0 and x<=c.width and y>=0 and y<=c.height,
                 'out-of-viewport coordinate reached Native anchor')
         end
     end end
@@ -405,6 +432,41 @@ Test('unknown viewport preserves finite coordinates without guessing logical bou
     S.Services.ScreenProjectionV3.GetUiParentViewport=function()return nil,nil end
     assert(G:RenderRange())
     assert(G.lastRangeSampling.points==3 and G.lastRangeSampling.viewportKnown==false)
+end)
+Test('one or two remaining projected points survive camera-plane clipping',function()
+    local S,R,G,c=Boot({20})
+    local surviving=2
+    function S.Services.ScreenProjectionV3:ProjectWorldBatch(world)
+        local points={}
+        for i=1,#world do
+            points[i]={x=150+3*i,y=200,depth=1,visible=i<=surviving}
+        end
+        return points,'native',{rigidSource='native'}
+    end
+    for _,n in ipairs({2,1,0,2}) do
+        surviving=n;c:Step(32)
+        assert(R.Authority.status=='partial' and G.lastRangeSampling.points==n)
+        assert(G.rangeHost.visible==(n>0))
+    end
+end)
+Test('saved 15m ring stays dormant on reload and follows the player after enabling',function()
+    local S,R,_,_,storage=Boot(nil,true)
+    assert(R:Initialize());assert(R.Commands:AddCircle())
+    local id=R.State.circles[1].id
+    assert(R.Commands:SetCircleRadius(id,15));assert(R.Commands:SetCirclePointCount(id,20))
+    assert(R.Commands:SetCirclePointSize(id,5));assert(R.Commands:SetCircleOpacity(id,1))
+    assert(R.Commands:SetCircleColor(id,1,0.28,0.28));assert(R.Commands:SetRefreshMs(26))
+    assert(S.Persistence:Flush() and storage.writes>0)
+    local fresh,ring,g,c=Boot(nil,true,storage.disk)
+    c:Step(1000);assert(not g.rangeHeld and not g.rangeHost)
+    assert(ring:Initialize());assert(ring:Enable());assert(g:Reconcile('enable'))
+    c:Step(32)
+    assert(ring.State.refreshMs==26 and ring.State.circles[1].radius==15)
+    assert(g.rangeHost.visible and g.lastRangeSampling.circles==1 and g.lastRangeSampling.points==20)
+    local first=g.rangePools['circle_'..id][1].root
+    local x,placements=first.x,c.placements
+    c.x=c.x+3;c:Step(32)
+    assert(first.x==x+15 and c.placements==placements+1 and #g.rangeDots==20)
 end)
 print('RANGE CONTINUITY RESULT '..passed..' passed / '..failed..' failed ('.._VERSION..')')
 if failed>0 then error('range continuity regressions failed: '..failed) end

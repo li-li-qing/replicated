@@ -32,7 +32,7 @@ local function Boot()
     UI.SetVisible=function(_,w,v)if not w then return false end;local change=w.visible~=v;w.visible=v;return change end
     UI.EnsureVisible=function(_,w,v)if not w then return false,false,'nil' end;local change=w.visible~=v;w.visible=v;return true,change end
     UI.SetAnchor=function(_,w,parent,x,y)c.anchors=c.anchors+1;if c.failAnchor then return false end;w.x,w.y=x,y;return true end
-    UI.EnsureAnchor=function(_,w,parent,x,y)if c.failAnchor then return false,false,'rejected' end;local change=w.x~=x or w.y~=y;if change then c.anchors=c.anchors+1;w.x,w.y=x,y end;return true,change end
+    UI.EnsureAnchor=function(_,w,parent,x,y)if c.failAnchor then return false,false,'rejected' end;local change=w.parent~=parent or w.x~=x or w.y~=y;if change then c.anchors=c.anchors+1;w.parent,w.x,w.y=parent,x,y end;return true,change end
     UI.SetFontSize=function()return true end;UI.SetColor=function()return true end
     dofile('services/rs_screen_projection_v3.lua')
     dofile('features/shared/rs_feature_slice_factory.lua')
@@ -122,7 +122,8 @@ for _,screen in ipairs({{1024,768},{1280,768},{1920,1080},{2559,1439}}) do
     assert(G:RenderUnit());assert(G.lastUnitSampling.viewportWidth==c.width and G.lastUnitSampling.viewportHeight==c.height)
     assert(G.lastUnitSampling.visibleEdges==1 and G.lastUnitSampling.clippedEdges==1)
     for _,dot in ipairs(G.unitPools.target)do if dot.root.visible then
-        local x=dot.root.x+21;local y=dot.root.y+33
+        local w,x,y=dot.root,21,33
+        while w and w~=G.unitHost do x,y=x+w.x,y+w.y;w=w.parent end
         assert(x>=0 and x<c.width and y>=0 and y<c.height,'wrong logical viewport or host transform')
     end end
  end)
@@ -189,6 +190,72 @@ Test('camera getters are not added to default native-unit fast path',function()
     local S,P,G,F,c=Boot();UIParent.GetViewCameraPos=function()error('default path must not read camera')end
     c.world.player={0,10,0};c.world.target={1,10,0};c.screen.player={500,400,1};c.screen.target={800,500,1}
     local out=P:ProjectUnitBatch({'player','target'});assert(out.player.visible and out.target.visible and c.global==0)
+end)
+Test('five individual world fallbacks share one camera sample and follow the next batch',function()
+    local S,P,G,F,c=Boot()
+    local tokens={'player','target','targettarget','watchtarget','watchtargettarget'}
+    for i,token in ipairs(tokens) do c.world[token]={i * 2,10,0} end
+    local cameraX,positions,directions,fovs=0,0,0,0
+    UIParent.GetViewCameraPos=function()positions=positions+1;return {x=cameraX,y=0,z=0} end
+    UIParent.GetViewCameraDir=function()directions=directions+1;return {x=0,y=1,z=0} end
+    UIParent.GetViewCameraFov=function()fovs=fovs+1;return 1.57 end
+    ConvertWorldToScreen=function()c.global=c.global+1 end
+    local options={deferWorldPosition=true}
+    local out,status=P:ProjectUnitBatch(tokens,options)
+    assert(status=='ready' and c.native==5 and c.worldReads==5 and c.global==5)
+    for _,token in ipairs(tokens) do
+        local row=out[token]
+        assert(row.visible and row.source=='world_fallback' and row.depth>0 and row.nativeError)
+    end
+    assert(positions==1 and directions==1 and fovs==1,
+        'same-batch camera getter counts: '..positions..'/'..directions..'/'..fovs)
+    cameraX=2
+    local moved=P:ProjectUnitBatch(tokens,options)
+    assert(positions==2 and directions==2 and fovs==2 and c.global==10)
+    assert(moved.target.x<out.target.x and moved.target.y==out.target.y and moved.target.depth<out.target.depth)
+end)
+Test('camera build failure is shared only for the current batch',function()
+    for _,options in ipairs({{deferWorldPosition=true},{preferCameraFallback=true}}) do
+        local S,P,G,F,c=Boot()
+        local tokens={'target','targettarget','watchtarget'}
+        for i,token in ipairs(tokens) do c.world[token]={i * 2,10,0} end
+        local available,positions=false,0
+        UIParent.GetViewCameraPos=function()
+            positions=positions+1
+            if available then return {x=0,y=0,z=0} end
+        end
+        ConvertWorldToScreen=function()c.global=c.global+1 end
+        local out=P:ProjectUnitBatch(tokens,options)
+        for _,token in ipairs(tokens) do
+            assert(not out[token].visible and out[token].reason=='world_projection_unavailable' and out[token].nativeError)
+        end
+        assert(P:GetHealth().failuresByReason.world_projection_unavailable==3 and c.global==3)
+        assert(positions==1,'failed camera build retried within batch: '..positions)
+        available=true
+        local recovered=P:ProjectUnitBatch(tokens,options)
+        assert(positions==2 and recovered.target.visible)
+        assert(recovered.target.source==(options.preferCameraFallback and 'camera_world' or 'world_fallback'))
+    end
+end)
+Test('world native successes and depth vetoes stay independent of a shared camera',function()
+    local S,P,G,F,c=Boot()
+    local tokens={'player','target','targettarget','watchtarget','watchtargettarget'}
+    c.world={player={0,10,0},target={2,10,0},targettarget={4,10,0},watchtarget={6,10,0},watchtargettarget={0,10,0}}
+    c.screen.player={625,375,1}
+    local positions=0
+    UIParent.GetViewCameraPos=function()positions=positions+1;return {x=0,y=0,z=0} end
+    ConvertWorldToScreen=function(x)
+        c.global=c.global+1
+        if x==4 then return 770,440,-1 end
+        if x==6 then return 885,465 end
+    end
+    local out=P:ProjectUnitBatch(tokens,{deferWorldPosition=true})
+    assert(c.global==3 and positions==1)
+    assert(out.player.visible and out.player.source=='native_alias_candidate')
+    assert(out.target.visible and out.target.source=='world_fallback')
+    assert(not out.targettarget.visible and out.targettarget.reason=='behind_camera')
+    assert(out.watchtarget.visible and out.watchtarget.x==885 and out.watchtarget.depth==1)
+    assert(not out.watchtargettarget.visible and out.watchtargettarget.aliasCandidate)
 end)
 Test('four lines keep cadence and pool growth budgets under frame pressure',function()
     local S,P,G,F,c=Boot();G.unitHeld=true;G:EnsureHost('unit');F.State.refreshMs=50
@@ -315,5 +382,75 @@ Test('range total-point budgeting never expands a low-density circle above its r
     assert(secondRow.renderPointCount<=3,'budgeting expanded requested 3 points to '..tostring(secondRow.renderPointCount))
 end)
 
+local function BootRealProjection()
+    local time,native=1000,0
+    ReplicatedSuite={Services={},NowMs=function()return time end,Reuse={Table={DeepCopy=function(t)
+        local out={};for k,v in pairs(t) do out[k]=v end;return out
+    end}}}
+    local S=ReplicatedSuite
+    ConvertWorldToScreen=function(x,y,z)
+        native=native+1
+        return x,y,z
+    end
+    dofile('core/rs_api.lua')
+    dofile('core/rs_api_capabilities.lua')
+    dofile('services/rs_screen_projection_v3.lua')
+    return S,S.Services.ScreenProjectionV3,function()return native end,function(value)time=value end
+end
+Test('world projection resolves the capability once per point without caching permission',function()
+    local S,P,native=BootRealProjection()
+    local R=S.ApiCapabilities
+    local get=R.Get
+    local reads=0
+    function R:Get(name)
+        if name=='ConvertWorldToScreen' then reads=reads+1 end
+        return get(self,name)
+    end
+    local points={}
+    for index=1,228 do points[index]={x=index,y=300+index,z=1} end
+    local out,source=P:ProjectWorldBatch(points)
+    assert(source=='native' and native()==228 and #out==228,'native projection did not cover sample')
+    for index,row in ipairs(out) do assert(row.visible and row.x==index and row.y==300+index and row.depth==1) end
+    assert(reads==228,'duplicate capability descriptor reads: '..reads)
+    assert(R:MarkRuntime('ConvertWorldToScreen','RuntimeFailed'))
+    local ok,_,err=S.Api:CallGlobalCapability('ConvertWorldToScreen',20,30,1)
+    assert(ok==false and err=='capability blocked: RuntimeFailed' and native()==228)
+    assert(R:MarkRuntime('ConvertWorldToScreen','RuntimeVerified'))
+    local ready,x,_,y,depth=S.Api:CallGlobalCapability('ConvertWorldToScreen',20,30,-1)
+    assert(ready==true and x==20 and y==30 and depth==-1 and native()==229)
+    ConvertWorldToScreen=nil
+    local missing,_,missingErr=S.Api:CallGlobalCapability('ConvertWorldToScreen',20,30,1)
+    assert(missing==false and missingErr=='capability blocked: Unavailable' and native()==229)
+end)
+Test('global capability aliases retain shared cooldown and exact return slots',function()
+    local S,_,native,SetTime=BootRealProjection()
+    local R=S.ApiCapabilities
+    local key,alias='Round3GlobalProjection','Round3Projection Alias'
+    local calls=0
+    Round3GlobalProjection=function(...)
+        calls=calls+1
+        assert(select('#',...)==4)
+        local x,y,z,trailing=...
+        assert(x==7 and y==nil and trailing==nil)
+        if z=='throw' then error('native projected error') end
+        return x,nil,z,17
+    end
+    assert(R:Register(key,{OfficialState='OfficialEnabled',Method=key,Cooldown=50}))
+    R.aliases['Round3ProjectionAlias']=key
+    assert(select('#',R:IsAllowed(key))==2 and select('#',S.Api:IsCapabilityAllowed(key))==2)
+    local ok,_,detail=S.Api:CallGlobalCapability(alias,7,nil,'throw',nil)
+    assert(ok==false and detail:find('native projected error',1,true) and calls==1)
+    SetTime(1049)
+    local blocked,_,err=S.Api:CallGlobalCapability(key,7,nil,8,nil)
+    assert(blocked==false and err=='capability cooldown active: 1ms remaining' and calls==1)
+    SetTime(1050)
+    local ready,x,_,y,z,d=S.Api:CallGlobalCapability(key,7,nil,8,nil)
+    assert(ready==true and x==7 and y==nil and z==8 and d==17 and calls==2 and native()==0)
+    local record=R:Get(key)
+    record.OfficialState='OfficialDisabled'
+    local denied,_,denial=S.Api:CallGlobalCapability(key,7,nil,8,nil)
+    assert(denied==false and denial=='capability blocked: OfficialDisabled' and calls==2)
+    Round3GlobalProjection=nil
+end)
 print('UNIT LINES RESULT '..passed..' passed / '..failed..' failed ('.._VERSION..')')
 if failed>0 then error('unit-lines regressions failed: '..failed) end

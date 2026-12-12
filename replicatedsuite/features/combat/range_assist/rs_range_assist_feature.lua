@@ -142,12 +142,12 @@ local function RangeAssistLegacyCircleId(feature)
     return tonumber(first.id)
 end
 
--- 共用一个 16ms Scheduler 任务，按启用点数适配刷新：<=48 点跟帧，中密度 32ms，高密度 48ms。
+-- 旧档共用一个 16ms Scheduler 任务，按启用点数适配刷新：<=48 点跟帧，中密度 32ms，高密度 48ms。
 -- 低帧率每帧最多回调一次，档位须按经过时间判断，不能按回调数除频；无 Consumer 即释放。
 local function RangeAssistRefreshInterval(feature)
     -- 用户显式绘制间隔优先；旧档缺值保留原密度自适应节奏，不扩大实际 Native 点预算。
     local configured=tonumber(feature.State.refreshMs)
-    if configured and configured>=1 then return configured end
+    if configured and configured>=1 then return configured, true end
     local total = 0
     -- 16ms 门只读已归一化 State；ResolveCircles 会复制数组并回写，放此处会持续分配。加载/配置事务边界再归一化。
     local circles = feature and type(feature.State) == "table" and feature.State.circles or nil
@@ -280,8 +280,10 @@ end
 
 -- 只读现有 Suite 时钟；不可用/倒退时只采用回调的保守名义间隔，并显式记录，不能停住渲染。
 local function RangeAssistShouldRefresh(feature, health)
-    local targetInterval = RangeAssistRefreshInterval(feature)
-    local divisor = math.max(1, math.floor(targetInterval / RANGE_ASSIST_REFRESH_MS + 0.5))
+    -- 显式间隔已由 Scheduler 累积余量。26ms 在 16ms 帧上会出现相邻两帧都到期，
+    -- 再按本次回调间隔过滤会吞帧。只有旧档的密度分档需要二次判断。
+    local targetInterval, scheduled = RangeAssistRefreshInterval(feature)
+    local divisor = scheduled and 1 or math.max(1, math.floor(targetInterval / RANGE_ASSIST_REFRESH_MS + 0.5))
     local now = type(S.NowMs) == "function" and tonumber(S.NowMs()) or nil
     if now ~= nil and (now ~= now or now < 0 or now == math.huge) then now = nil end
     local last = health.lastCallbackAtMs
@@ -436,15 +438,16 @@ return NewFeature("combat_range_assist", {
                     -- 缺朝向时保留原有世界轴向圆，半径仍有效，也不沿用上一帧朝向。
                     if facingX ~= nil then dx, dy = facingX * dx - facingY * dy, facingY * dx + facingX * dy end
                     offsetX[worldIndex], offsetY[worldIndex] = dx, dy
+                    local world=allWorldPoints[worldIndex]
+                    world.x,world.y,world.z=px+dx,py+dy,worldZ
+                end
+            else
+                for index=plan.firstIndex,plan.firstIndex+plan.renderCount-1 do
+                    local world=allWorldPoints[index]
+                    world.x,world.y,world.z=px+offsetX[index],py+offsetY[index],worldZ
                 end
             end
             plan.worldRadius, plan.facingAngle = worldRadius, angle
-        end
-        -- 扁平数值循环只读私有偏移数组；每点不再查方向表、圆首索引或调用 ipairs 迭代器。
-        -- 只把原有 worldPoints 传给投影服务，服务即使保留/改写输入点，也拿不到偏移缓存。
-        for index = 1, #offsetX do
-            local world = allWorldPoints[index]
-            world.x, world.y, world.z = px + offsetX[index], py + offsetY[index], worldZ
         end
 
         -- 所有圆最多 192 点整批投影，共用一个相机帧。Native 任一点失败时 rigidBatch 整批回退 Camera，再稳定 player 锚点差。
@@ -452,10 +455,12 @@ return NewFeature("combat_range_assist", {
         local projected, batchSource, ringBatch = projection:ProjectWorldBatch(allWorldPoints, {
             easyPullCompat = true, rigidBatch = true, stabilizeAnchor = true, aspectSafeCamera = true,
             anchorUnit = "player", anchorWorld = { x = px, y = py, z = pz + 0.25 },
-            metricScreenScale = metricScreenScale,
+            metricScreenScale = metricScreenScale, nativeProbeIndex = geometry.nativeProbeIndex,
         })
         projected = type(projected) == "table" and projected or {}
         local batch = type(ringBatch) == "table" and ringBatch or {}
+        -- 失败索引只随当前几何存活，几何重建或释放消费者时随之清除。
+        geometry.nativeProbeIndex = batch.nativeFailureIndex
 
         -- 一次整批投影共用同一标定事实，批次判定无需按圆重复转换与比较。
         local meterVerified = tostring(metricCalibration.worldScaleStatus or "") == "calibrated"
@@ -662,7 +667,7 @@ end
 -- 绘制专用小快照只复制坐标/样式，不复制页面圆列表、限制、诊断长串。
 -- 快照仍完全独立，上一帧的读者不能修改Authority，后续刷新不会改写旧快照。
 RangeAssist.RenderProjectionContractVersion = 1
-function RangeAssist:GetRenderProjection()
+function RangeAssist:GetRenderProjection(format)
     local batch = self.RangeLastBatch or {}
     local snapshot = {revision=self.Authority.revision,status=self.Authority.status,error=self.Authority.error,
         rows={},circleCount=0,enabledCircleCount=0,viewportWidth=batch.viewportWidth,viewportHeight=batch.viewportHeight}
@@ -671,10 +676,22 @@ function RangeAssist:GetRenderProjection()
         if circle.enabled~=false then snapshot.enabledCircleCount=snapshot.enabledCircleCount+1 end
     end
     for _, row in ipairs(self.Authority.rows) do
-        local points={}
-        for i, point in ipairs(row.points) do points[i]={x=point.x,y=point.y} end
-        snapshot.rows[#snapshot.rows+1]={key=row.key,circleKey=row.circleKey,points=points,
+        local view={key=row.key,circleKey=row.circleKey,
             color={row.color[1],row.color[2],row.color[3]},pointSize=row.pointSize,opacity=row.opacity}
+        if format=="packed" then
+            -- Presenter 专用坐标数组，仍按调用独立分配，不共享 Authority 或跨帧暂存。
+            local xy,count={},0
+            for i, point in ipairs(row.points) do
+                xy[2*i-1],xy[2*i]=point.x,point.y
+                count=i
+            end
+            view.pointXY,view.pointCount=xy,count
+        else
+            local points={}
+            for i, point in ipairs(row.points) do points[i]={x=point.x,y=point.y} end
+            view.points=points
+        end
+        snapshot.rows[#snapshot.rows+1]=view
     end
     return snapshot
 end

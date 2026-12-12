@@ -12,6 +12,22 @@ local function Test(name,fn)
 end
 local function Eq(a,b,msg)assert(type(a)=='number' and type(b)=='number' and math.abs(a-b)<.00001,(msg or 'not equal')..': '..tostring(a)..' / '..tostring(b))end
 local function Finite(n)return type(n)=='number' and n==n and n~=math.huge and n~=-math.huge end
+Test('overlay origin follows both offsets without extent calibration at zero delta',function()
+    local layout=Boot({layoutOnly=true}).S.Layout
+    local dx,extentCalls=0,0
+    UIParent.GetEffectiveOffset=function()return 40,60 end
+    local host={GetEffectiveOffset=function()return 40+dx,60 end,
+        GetEffectiveExtent=function()extentCalls=extentCalls+1;return 200,200 end}
+    for i=1,40 do
+        local x,y,known=layout:GetUiParentLocalOrigin(host,true)
+        assert(known and x==0 and y==0)
+    end
+    assert(extentCalls==0,'unnecessary overlay extent reads: '..extentCalls)
+    dx=17
+    local x,y,known=layout:GetUiParentLocalOrigin(host,true)
+    local expectedX,expectedY=layout:GetUiParentLocalOrigin(host)
+    assert(known and x>0 and x==expectedX and y==expectedY and extentCalls>0)
+end)
 local function Snap(t)
     if type(t)~='table' then return tostring(t) end
     local keys={};for k in pairs(t)do keys[#keys+1]=k end;table.sort(keys)
@@ -381,6 +397,54 @@ Test('real DiffRenderer explicit false never poisons anchor or extent cache',fun
     n.SetExtent=function()return false end
     assert(UI:EnsureExtent(n,600,500,'real_diff')==false,'native false extent accepted')
     assert(UI.NativeStateCache[n].width~=600,'rejected extent cached')
+end)
+Test('real DiffRenderer revalidates changed anchors after RSUI parent resolution',function()
+    local h=Boot()
+    dofile('ui/rs_ui_framework.lua')
+    dofile('ui/framework/rs_ui_component_core.lua')
+    local ui, rsui = h.S.UI, h.S.RSUI
+    local owner = 'real_anchor_resolver'
+    local root = h.Native(UIParent, 'anchor_parent', 0, 0, 100, 100)
+    local node = h.Native(root, 'anchor_child', 12, 34, 20, 20)
+    node.rsNativeGeneration = h.S.Generation
+    local addAnchor = node.AddAnchor
+    local resolves, onResolve = 0, nil
+    local parent = {kind='anchor_test', GetRoot=function() return root end}
+    function parent:GetContentRoot()
+        resolves = resolves + 1
+        if onResolve then onResolve() end
+        return root
+    end
+    assert(rsui:IsComponent(parent))
+
+    local function AssertRejected(resolveAction)
+        node.anchorRemoved = false
+        local before = resolves
+        onResolve = resolveAction
+        local accepted, changed, reason = ui:EnsureAnchor(node, parent, 50, 60, owner)
+        assert(accepted == false and changed == false and reason == 'native_anchor_rejected')
+        assert(not node.anchorRemoved, 'RSUI lookup invalidated widget before native anchor mutation')
+        Eq(node.x, 12)
+        Eq(node.y, 34)
+        Eq(resolves, before + 1, 'resolved component once')
+    end
+
+    AssertRejected(function() node.rsUiDegraded = true end)
+    node.rsUiDegraded = nil
+    AssertRejected(function() h.S.Generation = h.S.Generation + 1 end)
+    node.rsNativeGeneration = h.S.Generation
+    AssertRejected(function() node.AddAnchor = nil end)
+    node.AddAnchor = addAnchor
+    local leased
+    AssertRejected(function() leased = ui:BeginNativeGeometryLease(node, owner) end)
+    assert(leased and ui:EndNativeGeometryLease(node, owner))
+
+    onResolve = nil
+    local accepted, changed = ui:EnsureAnchor(node, parent, 50, 60, owner)
+    assert(accepted and changed and node.anchorRemoved and node.parent == root)
+    Eq(node.x, 50)
+    Eq(node.y, 60)
+    Eq(resolves, 5, 'retry resolved component once')
 end)
 Test('live Shell chrome failure rolls back native geometry, not only Lua size',function()
     local h=Boot();local surface=h:Surface(Save(h,300,200,420,286));surface:Show(true)

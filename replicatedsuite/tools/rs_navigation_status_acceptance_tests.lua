@@ -8,6 +8,8 @@ dofile("features/rs_feature_registry.lua")
 local R = assert(ReplicatedSuite.FeatureRegistry, "FeatureRegistry missing")
 
 local expected = {
+    ["combat.stats"] = { state = "complete", incomplete = false },
+    ["combat.facing_indicator"] = { state = "complete", incomplete = false },
     ["combat.buff_display"] = { state = "complete", incomplete = false },
     ["life.activities"] = { state = "complete", incomplete = false },
     ["life.trade"] = { state = "complete", incomplete = false },

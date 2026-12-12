@@ -142,6 +142,13 @@ local UnitLines = NewFeature("combat_unit_lines", {
         pairPoints = Copy({ target = 24, targettarget = 24, focus = 24, focustarget = 24 }),
         pairSizes = Copy({ target = 4, targettarget = 4, focus = 4, focustarget = 4 }) },
     observationContractVersion = 2,
+    -- 切换或清空目标时立即替换旧端点。仅焦点连线无需读取当前目标。
+    event = "TARGET_CHANGED",
+    onEvent = function(feature)
+        if feature.State.showTarget ~= false or feature.State.showTargetTarget ~= false then
+            return feature.Authority:Refresh("target_changed")
+        end
+    end,
     reconcileDemand = function(feature, before, after)
         local b, a = tonumber(before and before.count) or 0, tonumber(after and after.count) or 0
         if b <= 0 and a > 0 then return StartUnitLineTask(feature)
@@ -187,7 +194,7 @@ local UnitLines = NewFeature("combat_unit_lines", {
         local source = plan.tokens
         local tokens = { source[1], source[2], source[3], source[4], source[5] }
         -- rp_api.lua 参考仅按 Native depth<=0 裁剪；RU 相机基向量与 world position 空间不一致，额外前半球判断会把 player 误裁。
-        local projected,batchErr = projection:ProjectUnitBatch(tokens,{ worldZOffset=1 })
+        local projected,batchErr = projection:ProjectUnitBatch(tokens,{ worldZOffset=1, deferWorldPosition=true })
         projected=type(projected)=="table" and projected or {}
         -- 健康计数必须在本次采集之后读取，旧实现报告的是上一批。端点来自Service事实，
         -- 保存screen/world各自的错误给统一诊断，避免焦点缺失永远只有一个泛化字符串。

@@ -42,4 +42,8 @@ local childId=S.PhysicalId('v3_path_factory_child')
 assert(S.NativeObjectFactory:CreateChild(parent,'label',childId,0,true))
 local duplicate,err=S.NativeObjectFactory:CreateChild(parent,'label',childId,0,true)
 assert(duplicate==nil and tostring(err):find('duplicate native widget identity',1,true),'factory duplicate ownership fence changed')
+local optionalId=S.PhysicalId('v3_optional_line')
+local unsupported={CreateChildWidget=function()return false end}
+assert(S.NativeObjectFactory:CreateChild(unsupported,'line',optionalId,0,false)==nil)
+assert(not S.NativeObjectFactory.liveByPhysical[optionalId],'rejected child kept a reserved ID')
 print('NATIVE WIDGET PATH: PASS (15 levels, distinct siblings, 12000 identities, full generation, reverse map)')
